@@ -56,7 +56,8 @@ data Config =
   Config {
     configBindTarget :: BindTarget,
     configHackagePath :: FilePath,
-    configFrontEndPath :: FilePath
+    configFrontEndPath :: FilePath,
+    configCheckMemory :: Bool -- See Note [Startup]
   }
 
 type HackageSearchAPI =
@@ -394,19 +395,24 @@ the page cache, longer from a cold disk), so the server creates its socket
 right away and loads the corpus in the background. Until the first load
 finishes, searches respond with an error asking to try again.
 
-But if there isn't enough memory for the corpus, we'd rather fail to start,
-so that deploy-rs rolls back to the previous version, than crash after
-starting. So before creating the socket, 'checkMemory' estimates the memory
-needed from the sizes of the files to load (without reading them), and exits
-if it exceeds the memory available, as reported by the kernel (MemAvailable)
-and the service's cgroup (memory.max), whichever is lower. The old server
-process is already stopped by then: systemd stops it before starting the new
-one, so its memory counts as available.
+A consequence is that if loading fails, e.g. runs out of memory, the server
+has already started, so a deploy isn't rolled back; systemd restarts the
+server instead.
+
+With --check-memory, the server tries to fail to start in that case instead,
+so that deploy-rs rolls back to the previous version. Before creating the
+socket, 'checkMemory' estimates the memory needed from the sizes of the files
+to load (without reading them), and exits if it exceeds the memory available,
+as reported by the kernel (MemAvailable) and the service's cgroup
+(memory.max), whichever is lower. The old server process is already stopped
+by then: systemd stops it before starting the new one, so its memory counts as
+available.
 
 The check has to be quick: the service unit (managed outside this repository)
 expects the socket to exist 5 seconds after the start. It only reads file
 sizes, in parallel, which takes well under that when the file metadata is
-cached.
+cached, but not necessarily otherwise. That's why it's off by default (and
+the unit doesn't pass the flag).
 -}
 
 -- Runtime overhead on top of the corpus and the result cache.
@@ -504,16 +510,18 @@ configOptP = do
     BindOnUnixSocket <$> Opt.strOption (Opt.long "unix" <> Opt.metavar "PATH")
   configHackagePath <- Opt.strOption (Opt.long "hackage" <> Opt.metavar "PATH")
   configFrontEndPath <- Opt.strOption (Opt.long "frontend" <> Opt.metavar "PATH")
-  pure Config{configBindTarget, configHackagePath, configFrontEndPath}
+  configCheckMemory <- Opt.switch (Opt.long "check-memory" <>
+    Opt.help "Exit before serving if there isn't enough memory for the corpus")
+  pure Config{configBindTarget, configHackagePath, configFrontEndPath, configCheckMemory}
 
 main :: IO ()
 main = do
   register ghcMetrics
-  config@Config{configBindTarget} <-
+  config@Config{configBindTarget, configCheckMemory} <-
     Opt.execParser $
       Opt.info (configOptP <**> Opt.helper)
         (Opt.fullDesc <> Opt.header "Hackage Search")
-  checkMemory config -- See Note [Startup]
+  when configCheckMemory (checkMemory config) -- See Note [Startup]
   corpus <- newCorpus
   ready <- newIORef False
   slots <- newQSem =<< getNumCapabilities -- See Note [Search limits]
