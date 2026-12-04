@@ -4,11 +4,12 @@
 module Main (main) where
 
 import Control.Applicative ((<|>), (<**>))
-import Control.Concurrent (threadDelay)
+import Control.Concurrent (getNumCapabilities, threadDelay)
+import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
 import Control.Concurrent.Async (race_)
 import Control.DeepSeq (rnf)
 import Control.Exception hiding (Handler)
-import Control.Monad (forM_, guard)
+import Control.Monad (forM_, guard, when)
 import Control.Monad.Except (throwError)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Maybe (MaybeT(..), runMaybeT)
@@ -38,7 +39,7 @@ import Servant.HTML.Blaze (HTML)
 import Servant.Prometheus (meters, monitorServant)
 import Servant.Prometheus.Export (MetricsApi, serveMetrics)
 import Servant.Server (Application, Server, err400, serve)
-import Servant.Types.SourceT (SourceT(..), StepT(..))
+import Servant.Types.SourceT (SourceT(..), StepT(..), source)
 import System.FilePath ((</>))
 import qualified System.FilePath as FilePath
 import System.IO (hPutStrLn, readFile, stderr)
@@ -123,10 +124,12 @@ data SearchStep
   | SearchDone
   | SearchError !Text
 
-withSearch :: Corpus -> String -> (IO SearchStep -> IO a) -> IO a
-withSearch (Corpus corpus) search_pattern k =
+-- The semaphore limits how many searches run in Rust at once.
+-- See Note [Search limits]
+withSearch :: QSem -> Corpus -> String -> (IO SearchStep -> IO a) -> IO a
+withSearch slots (Corpus corpus) search_pattern k =
   bracket
-    (withUtf8 search_pattern (c_search_new corpus))
+    (withSlot (withUtf8 search_pattern (c_search_new corpus)))
     c_search_free $ \search ->
   alloca $ \p_out ->
   alloca $ \p_out_len ->
@@ -138,7 +141,7 @@ withSearch (Corpus corpus) search_pattern k =
           bs <- ByteString.packCStringLen (castCChar out, fromIntegral out_len)
           return (Text.decodeUtf8 bs, ByteString.length bs)
         next = do
-          r <- c_search_next search p_out p_out_len p_matches
+          r <- withSlot (c_search_next search p_out p_out_len p_matches)
           case r of
             0 -> return SearchDone
             1 -> do
@@ -148,41 +151,86 @@ withSearch (Corpus corpus) search_pattern k =
             _ -> SearchError . fst <$> read_out
     k next
   where
+    withSlot :: IO b -> IO b
+    withSlot = bracket_ (waitQSem slots) (signalQSem slots)
     castCChar :: Ptr Word8 -> Ptr CChar
     castCChar = castPtr
 
 --------------------------------------------------------------------------------
 
-searchCorpus :: Corpus -> String -> SourceT IO Text
-searchCorpus corpus search_pattern =
+searchCorpus :: QSem -> Corpus -> String -> SourceT IO Text
+searchCorpus slots corpus search_pattern
+  | length search_pattern > maxPatternLength = -- See Note [Search limits]
+      source [jsonEncodeErr (Text.pack ("The query is longer than " ++ show maxPatternLength ++ " characters"))]
+  | otherwise =
   SourceT $ \k ->
-  withSearch corpus search_pattern $ \next -> do
+  withSearch slots corpus search_pattern $ \next -> do
   start <- getMonotonicTime
-  let go sent total = Effect $ do
-        step <- next
-        case step of
-          SearchPending -> return (go sent total)
-          SearchDone -> return (Yield (jsonEncodeSummary total) Stop)
-          SearchError err -> return (Yield (jsonEncodeErr err) Stop)
-          SearchFile file_json size matches -> do
-            let sent' = sent + size
-            now <- getMonotonicTime
-            threadDelay (throttle (now - start) sent') -- See Note [Rate limiting]
-            return (Yield file_json (go sent' (total + matches)))
+  let time_limit = fromIntegral searchTimeLimit
+      timed_out = jsonEncodeErr (Text.pack ("The search took longer than " ++ show searchTimeLimit ++ " seconds"))
+      go sent total = Effect $ do
+        elapsed <- secondsSince start
+        if elapsed >= time_limit then return (Yield timed_out Stop) else do
+          step <- next
+          case step of
+            SearchPending -> return (go sent total)
+            SearchDone -> return (Yield (jsonEncodeSummary total) Stop)
+            SearchError err -> return (Yield (jsonEncodeErr err) Stop)
+            SearchFile file_json size matches -> do
+              let sent' = sent + size
+              elapsed' <- secondsSince start
+              -- See Note [Rate limiting]; don't sleep past the time limit.
+              sleepSeconds (min (throttle elapsed' sent') (time_limit - elapsed'))
+              return (Yield file_json (go sent' (total + matches)))
   k (go 0 0)
+
+-- See Note [Search limits]
+maxPatternLength, searchTimeLimit :: Int
+maxPatternLength = 1000 -- characters
+searchTimeLimit = 120   -- seconds
+
+{- Note [Search limits]
+~~~~~~~~~~~~~~~~~~~~~~~
+The query comes from untrusted users, so a search is bounded in several ways:
+
+  * Queries longer than 'maxPatternLength' are rejected outright.
+  * The regex engine runs in time linear in the input (no backtracking), and
+    its compiled size and lazy DFA cache are limited (see build_matcher in
+    backend/core/src/lib.rs), so a pattern can't blow up memory either.
+  * Linear can still be slow, and a rate-limited search with many results
+    can run for a long time. A search is stopped with an error after
+    'searchTimeLimit' seconds, including the time spent waiting on the rate
+    limiter, see Note [Rate limiting].
+  * Safe foreign calls don't occupy a capability, so -N doesn't bound how many
+    searches scan the corpus at once. A semaphore with one slot per capability
+    does. A slot is held for one step of the search (see Note [Search budget]
+    in backend/core/src/lib.rs), not for the whole request, because a request
+    spends most of its time waiting on the rate limiter or the client, and
+    shouldn't block others meanwhile.
+-}
 
 -- Bytes of results sent without delay, then the rate (in bytes per second) at
 -- which the rest is sent. See Note [Rate limiting]
 rateLimitBurst, rateLimitRate :: Int
-rateLimitBurst = 10 * 1000 * 1000
-rateLimitRate = 1000 * 1000
+rateLimitBurst = megabytes 10
+rateLimitRate = megabytes 1
+
+megabytes :: Int -> Int
+megabytes n = n * 1000 * 1000
 
 -- Input: seconds since the search started, bytes sent including the next result
--- Output: delay in microseconds before sending it
-throttle :: Double -> Int -> Int
-throttle elapsed sent = max 0 (round ((due - elapsed) * 1000000))
+-- Output: seconds to wait before sending it (negative if it's overdue)
+throttle :: Double -> Int -> Double
+throttle elapsed sent = due - elapsed
   where
     due = fromIntegral (max 0 (sent - rateLimitBurst)) / fromIntegral rateLimitRate
+
+secondsSince :: Double -> IO Double
+secondsSince start = subtract start <$> getMonotonicTime
+
+-- Does nothing if the duration is not positive.
+sleepSeconds :: Double -> IO ()
+sleepSeconds t = when (t > 0) (threadDelay (round (to_micro t)))
 
 {- Note [Rate limiting]
 ~~~~~~~~~~~~~~~~~~~~~~~
@@ -201,11 +249,11 @@ against the time since the search started, so time spent searching counts
 towards it.
 -}
 
-hackageSearchServer :: Config -> Corpus -> Server HackageSearchAPI
-hackageSearchServer config corpus =
+hackageSearchServer :: Config -> QSem -> Corpus -> Server HackageSearchAPI
+hackageSearchServer config slots corpus =
   serveMetrics :<|> searchH :<|> viewfileH :<|> frontendH
   where
-    searchH q = return (searchCorpus corpus q)
+    searchH q = return (searchCorpus slots corpus q)
     viewfileH q = do
       mResult <- liftIO (viewFile config q)
       case mResult of
@@ -343,10 +391,11 @@ main = do
         (Opt.fullDesc <> Opt.header "Hackage Search")
   corpus <- newCorpus
   loaded_ids <- refreshCorpus config corpus []  -- See Note [Corpus refresh]
+  slots <- newQSem =<< getNumCapabilities -- See Note [Search limits]
   mtrs <- register $ meters hackageSearchAPI
   race_ (watchManifest config corpus loaded_ids) $
     runServer configBindTarget . monitorServant mtrs . serve hackageSearchAPI $
-      hackageSearchServer config corpus
+      hackageSearchServer config slots corpus
 
 data BindTarget
   = BindOnPort Int
