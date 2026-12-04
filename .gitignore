@@ -22,3 +22,6 @@ tags
 
 # Nix
 result
+
+# Cargo
+target
