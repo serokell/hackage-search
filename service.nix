@@ -68,7 +68,7 @@ in {
         requires = [ "network-online.target" ];
         after = requires;
 
-        path = with pkgs; [ ripgrep cfg.package ];
+        path = [ cfg.package ];
 
         script =
           let serve =

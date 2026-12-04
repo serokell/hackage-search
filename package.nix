@@ -15,6 +15,7 @@ let
 
   ghcWithPackages =
     haskellPackages.ghcWithPackages (p: [
+      p.async
       p.servant-server
       p.servant-blaze
       p.http-client-tls
@@ -45,6 +46,8 @@ let
   shellInputs = [
     pkgs.haskellPackages.html-validator-cli
     pkgs.ghcid
+    pkgs.cargo
+    pkgs.rustc
   ] ++
   (if pkgs.stdenv.isLinux then [pkgs.inotify-tools] else []);
 
@@ -55,6 +58,15 @@ let
 in
 
 rec {
+
+  # In-memory search engine, linked into hackage-search as a static library
+  core =
+    pkgs.rustPlatform.buildRustPackage {
+      pname = "hackage-search-core";
+      version = "0.1.0";
+      src = ./backend/core;
+      cargoLock.lockFile = ./backend/core/Cargo.lock;
+    };
 
   download =
     pkgs.stdenv.mkDerivation rec {
@@ -82,7 +94,8 @@ rec {
         ghc "$src/Search.hs" \
           -outputdir backend-build-artifacts \
           -o "$out/bin/hackage-search" \
-          -Wall -threaded -O2 -with-rtsopts="-N"
+          -Wall -threaded -O2 -with-rtsopts="-N" \
+          -L"${core}/lib" -lhackage_search_core
       '';
       buildInputs = backendInputs;
       inherit LOCALE_ARCHIVE;

@@ -1,11 +1,11 @@
 {-# LANGUAGE TypeFamilies, TypeOperators, PolyKinds, DataKinds,
-             NamedFieldPuns, ApplicativeDo, MultiParamTypeClasses,
-             DerivingVia, TypeApplications #-}
+             NamedFieldPuns, ApplicativeDo, MultiParamTypeClasses #-}
 
 module Main (main) where
 
 import Control.Applicative ((<|>), (<**>))
 import Control.Concurrent (threadDelay)
+import Control.Concurrent.Async (race_)
 import Control.DeepSeq (rnf)
 import Control.Exception hiding (Handler)
 import Control.Monad (forM_, guard)
@@ -13,22 +13,19 @@ import Control.Monad.Except (throwError)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Maybe (MaybeT(..), runMaybeT)
 import qualified Data.Aeson as JSON
-import qualified Data.Aeson.Encoding.Internal as JSON (list, pairStr)
-import Data.ByteString (ByteString)
+import qualified Data.Aeson.Encoding.Internal as JSON (pairStr)
 import qualified Data.ByteString as ByteString
 import qualified Data.ByteString.Builder as ByteString.Builder
 import qualified Data.ByteString.Lazy as ByteString.Lazy
-import qualified Data.Map as Map
-import Data.Monoid (Endo(..))
 import qualified Data.Streaming.Network
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
-import qualified Data.Text.IO as Text
-import Data.String (fromString)
-import qualified Distribution.Package as Cabal
-import qualified Distribution.Parsec as Cabal
-import qualified Distribution.Pretty as Cabal
+import Data.Word (Word8, Word64)
+import Foreign.C.Types (CChar, CInt(..), CSize(..))
+import Foreign.Marshal.Alloc (alloca)
+import Foreign.Ptr (Ptr, castPtr)
+import Foreign.Storable (peek)
 import qualified Network.Socket
 import Network.Wai.Handler.Warp (defaultSettings, run, runSettingsSocket)
 import qualified Options.Applicative as Opt
@@ -43,11 +40,8 @@ import Servant.Server (Application, Server, err400, serve)
 import Servant.Types.SourceT (SourceT(..), StepT(..))
 import System.FilePath ((</>))
 import qualified System.FilePath as FilePath
-import System.IO (hIsEOF, readFile)
+import System.IO (hPutStrLn, readFile, stderr)
 import System.IO.Error (isDoesNotExistError)
-import System.Process
-  ( CreateProcess, withCreateProcess
-  , StdStream(..), cwd, proc, std_err, std_in, std_out )
 import qualified Text.Blaze.Html5 as H
 import qualified Text.Blaze.Html5.Attributes as H.A
 
@@ -70,33 +64,113 @@ type HackageSearchAPI =
 hackageSearchAPI :: Proxy HackageSearchAPI
 hackageSearchAPI = Proxy
 
-runRg :: CreateProcess -> SourceT IO Text
-runRg create_rg =
-  SourceT $ \k ->
-  withCreateProcess create_rg $ \_ (Just hOut) (Just hErr) _ ->
-  let go i (ProcessRgYield s next) = Yield s (go i next)
-      go i (ProcessRgPause next) = Effect $ do
-        threadDelay (slowdown i * 1000) -- See Note [Rate limiting]
-        return $ go (i+1) next
-      go i (ProcessRgRequest f) = Effect $ do
-        eof <- hIsEOF hOut
-        if eof then do
-          err <- Text.hGetContents hErr
-          if Text.null err
-            then return Stop
-            else return (Yield (jsonEncodeErr err) Stop)
-        else do
-          s <- Text.hGetLine hOut
-          return $
-            case JSON.eitherDecode' (ByteString.Lazy.fromStrict (Text.encodeUtf8 s)) of
-              Left err -> go i (ProcessRgFail (Text.pack err))
-              Right rg_out -> go i (f rg_out)
-      go _ (ProcessRgFail err) = Yield (jsonEncodeErr err) Stop
-      go _ (ProcessRgComplete matches) = Yield (jsonEncodeSummary matches) Stop
-  in
-    k (go 0 processRg)
+------------------------- Rust core (backend/core) -----------------------------
 
--- Input: iteration number
+data CorpusObj
+data SearchObj
+
+-- The corpus is allocated once and lives as long as the process.
+newtype Corpus = Corpus (Ptr CorpusObj)
+
+foreign import ccall unsafe "hs_corpus_new"
+  c_corpus_new :: IO (Ptr CorpusObj)
+
+foreign import ccall safe "hs_corpus_update"
+  c_corpus_update :: Ptr CorpusObj -> Ptr CChar -> CSize -> Ptr CChar -> CSize -> IO CSize
+
+foreign import ccall unsafe "hs_corpus_stats"
+  c_corpus_stats :: Ptr CorpusObj -> Ptr Word64 -> Ptr Word64 -> Ptr Word64 -> IO ()
+
+foreign import ccall safe "hs_search_new"
+  c_search_new :: Ptr CorpusObj -> Ptr CChar -> CSize -> IO (Ptr SearchObj)
+
+-- safe: dropping the last reference to an outdated snapshot frees its memory
+foreign import ccall safe "hs_search_free"
+  c_search_free :: Ptr SearchObj -> IO ()
+
+foreign import ccall safe "hs_search_next"
+  c_search_next :: Ptr SearchObj -> Ptr (Ptr Word8) -> Ptr CSize -> Ptr Word64 -> Ptr Word64 -> IO CInt
+
+withUtf8 :: String -> (Ptr CChar -> CSize -> IO a) -> IO a
+withUtf8 s k =
+  ByteString.useAsCStringLen (Text.encodeUtf8 (Text.pack s)) $ \(ptr, len) ->
+  k ptr (fromIntegral len)
+
+newCorpus :: IO Corpus
+newCorpus = fmap Corpus c_corpus_new
+
+-- Returns the number of packages that failed to load.
+updateCorpus :: Corpus -> FilePath -> [String] -> IO Int
+updateCorpus (Corpus corpus) packages_dir package_ids =
+  withUtf8 packages_dir $ \dir_ptr dir_len ->
+  withUtf8 (unlines package_ids) $ \ids_ptr ids_len ->
+  fmap fromIntegral (c_corpus_update corpus dir_ptr dir_len ids_ptr ids_len)
+
+data CorpusStats = CorpusStats { stats_packages, stats_files, stats_bytes :: !Word64 }
+
+corpusStats :: Corpus -> IO CorpusStats
+corpusStats (Corpus corpus) =
+  alloca $ \p_packages ->
+  alloca $ \p_files ->
+  alloca $ \p_bytes -> do
+    c_corpus_stats corpus p_packages p_files p_bytes
+    CorpusStats <$> peek p_packages <*> peek p_files <*> peek p_bytes
+
+data SearchStep
+  = SearchFile !Text !Int !Int  -- JSON-encoded result, matched lines, matches
+  | SearchPending               -- See Note [Search budget] in backend/core/src/lib.rs
+  | SearchDone
+  | SearchError !Text
+
+withSearch :: Corpus -> String -> (IO SearchStep -> IO a) -> IO a
+withSearch (Corpus corpus) search_pattern k =
+  bracket
+    (withUtf8 search_pattern (c_search_new corpus))
+    c_search_free $ \search ->
+  alloca $ \p_out ->
+  alloca $ \p_out_len ->
+  alloca $ \p_matched_lines ->
+  alloca $ \p_matches -> do
+    let read_out = do
+          out <- peek p_out
+          out_len <- peek p_out_len
+          -- copy: the buffer is only valid until the next call
+          bs <- ByteString.packCStringLen (castCChar out, fromIntegral out_len)
+          return (Text.decodeUtf8 bs)
+        next = do
+          r <- c_search_next search p_out p_out_len p_matched_lines p_matches
+          case r of
+            0 -> return SearchDone
+            1 -> SearchFile <$> read_out
+                   <*> fmap fromIntegral (peek p_matched_lines)
+                   <*> fmap fromIntegral (peek p_matches)
+            2 -> return SearchPending
+            _ -> SearchError <$> read_out
+    k next
+  where
+    castCChar :: Ptr Word8 -> Ptr CChar
+    castCChar = castPtr
+
+--------------------------------------------------------------------------------
+
+searchCorpus :: Corpus -> String -> SourceT IO Text
+searchCorpus corpus search_pattern =
+  SourceT $ \k ->
+  withSearch corpus search_pattern $ \next ->
+  let go i total = Effect $ do
+        step <- next
+        case step of
+          SearchPending -> return (go i total)
+          SearchDone -> return (Yield (jsonEncodeSummary total) Stop)
+          SearchError err -> return (Yield (jsonEncodeErr err) Stop)
+          SearchFile file_json matched_lines matches -> do
+            let i' = i + matched_lines
+            threadDelay (sum (map slowdown [i .. i'-1]) * 1000) -- See Note [Rate limiting]
+            return (Yield file_json (go i' (total + matches)))
+  in
+    k (go 0 0)
+
+-- Input: iteration number (one per matched line)
 -- Output: delay in milliseconds
 slowdown :: Int -> Int
 slowdown i = min 1000 (i `quot` 100)
@@ -114,11 +188,11 @@ We mitigate the issue by waiting for longer and longer periods of time for
 every next result.
 -}
 
-hackageSearchServer :: Config -> Server HackageSearchAPI
-hackageSearchServer config =
+hackageSearchServer :: Config -> Corpus -> Server HackageSearchAPI
+hackageSearchServer config corpus =
   serveMetrics :<|> searchH :<|> viewfileH :<|> frontendH
   where
-    searchH q = liftIO (rgSearch config q)
+    searchH q = return (searchCorpus corpus q)
     viewfileH q = do
       mResult <- liftIO (viewFile config q)
       case mResult of
@@ -167,16 +241,54 @@ retryIf p (n, d) act = go n
         (\() -> do threadDelay d; go (k-1))
         act
 
-rgSearch :: Config -> String -> IO (SourceIO Text)
-rgSearch config rg_pattern = do
-  package_ids <- readManifest config
-  let rg_opts = ["--json", "--no-ignore", "--context", "2", "--sort", "path", "--regexp", rg_pattern]
-  return $
-    runRg (proc "rg" (rg_opts ++ package_ids))
-      { cwd = Just (packagesPath config),
-        std_out = CreatePipe,
-        std_err = CreatePipe,
-        std_in = NoStream }
+{- Note [Corpus refresh]
+~~~~~~~~~~~~~~~~~~~~~~~~
+The contents of all packages listed in the manifest are kept in memory by the
+Rust core. The corpus is loaded before the server starts accepting requests,
+and then a background thread polls the manifest and updates the corpus
+whenever the downloader changes it. Only new packages are read from disk on an
+update; see Note [Corpus snapshots] in backend/core/src/lib.rs.
+
+Searches that are in progress during an update continue to use the old
+snapshot until they finish.
+
+The watcher runs alongside the server via 'race_', so if it dies (which only
+happens on a bug: I/O errors are caught and logged), the exception propagates
+to 'main' and the process exits instead of silently serving a stale corpus.
+systemd then restarts the service.
+-}
+
+manifestPollInterval :: Int
+manifestPollInterval = to_micro 60
+
+-- Returns the package ids the corpus is in sync with.
+refreshCorpus :: Config -> Corpus -> [String] -> IO [String]
+refreshCorpus config corpus loaded_ids =
+  handle on_error $ do
+    package_ids <- readManifest config
+    if package_ids == loaded_ids then return loaded_ids else do
+      logMsg ("Loading packages (" ++ show (length package_ids) ++ " in the manifest)")
+      failures <- updateCorpus corpus (packagesPath config) package_ids
+      CorpusStats{stats_packages, stats_files, stats_bytes} <- corpusStats corpus
+      logMsg ("Corpus updated: " ++ show stats_packages ++ " packages, " ++
+              show stats_files ++ " files, " ++
+              show (stats_bytes `quot` (1024*1024)) ++ " MiB" ++
+              (if failures > 0 then ", " ++ show failures ++ " failed to load" else ""))
+      return package_ids
+  where
+    on_error :: IOException -> IO [String]
+    on_error e = do
+      logMsg ("Could not read the manifest: " ++ show e)
+      return loaded_ids
+
+watchManifest :: Config -> Corpus -> [String] -> IO ()
+watchManifest config corpus loaded_ids = do
+  threadDelay manifestPollInterval
+  loaded_ids' <- refreshCorpus config corpus loaded_ids
+  watchManifest config corpus loaded_ids'
+
+logMsg :: String -> IO ()
+logMsg = hPutStrLn stderr
 
 jsonEncodeErr :: Text -> Text
 jsonEncodeErr err =
@@ -216,9 +328,12 @@ main = do
     Opt.execParser $
       Opt.info (configOptP <**> Opt.helper)
         (Opt.fullDesc <> Opt.header "Hackage Search")
+  corpus <- newCorpus
+  loaded_ids <- refreshCorpus config corpus []  -- See Note [Corpus refresh]
   mtrs <- register $ meters hackageSearchAPI
-  runServer configBindTarget . monitorServant mtrs . serve hackageSearchAPI $
-    hackageSearchServer config
+  race_ (watchManifest config corpus loaded_ids) $
+    runServer configBindTarget . monitorServant mtrs . serve hackageSearchAPI $
+      hackageSearchServer config corpus
 
 data BindTarget
   = BindOnPort Int
@@ -232,354 +347,6 @@ runServer (BindOnUnixSocket path) = \app ->
     (Data.Streaming.Network.bindPath path)
     Network.Socket.close
     (\socket -> runSettingsSocket defaultSettings socket app)
-
----------------------------- Reading rg output --------------------------------
-
-data RgOut
-  = RgOutBegin {
-      rg_out_begin_path :: !RgOutData
-    }
-  | RgOutMatch {  -- also represents a RgOutContext
-      rg_out_match_path :: !RgOutData,
-      rg_out_match_lines :: !RgOutData,
-      rg_out_match_line_number :: !Int,
-      rg_out_match_absolute_offset :: !Int,
-      rg_out_match_submatches :: ![RgOutSubmatch]
-    }
-  | RgOutEnd {
-      rg_out_end_path :: !RgOutData,
-      rg_out_end_stats :: !RgOutStats
-    }
-  | RgOutSummary {
-      rg_out_summary_elapsed_total :: !RgOutDuration,
-      rg_out_summary_stats :: !RgOutStats
-    }
-
-instance JSON.FromJSON RgOut where
-  parseJSON =
-    JSON.withObject "RgOut" $ \j -> do
-      t <- j JSON..: fromString "type"
-      d <- j JSON..: fromString "data"
-      parseDataJSON t d
-    where
-      parseDataJSON "begin"   = parseBeginJSON
-      parseDataJSON "match"   = parseMatchOrContextJSON
-      parseDataJSON "context" = parseMatchOrContextJSON
-      parseDataJSON "end"     = parseEndJSON
-      parseDataJSON "summary" = parseSummaryJSON
-      parseDataJSON _ = \_ -> fail "Unknown type"
-
-      parseBeginJSON =
-        JSON.withObject "RgOutBegin" $ \j -> do
-          rg_out_begin_path <- j JSON..: fromString "path"
-          pure RgOutBegin{ rg_out_begin_path }
-
-      parseMatchOrContextJSON =
-        JSON.withObject "RgOutMatch" $ \j -> do
-          rg_out_match_path <- j JSON..: fromString "path"
-          rg_out_match_lines <- j JSON..: fromString "lines"
-          rg_out_match_line_number <- j JSON..: fromString "line_number"
-          rg_out_match_absolute_offset <- j JSON..: fromString "absolute_offset"
-          rg_out_match_submatches <- j JSON..: fromString "submatches"
-          pure RgOutMatch{
-            rg_out_match_path,
-            rg_out_match_lines,
-            rg_out_match_line_number,
-            rg_out_match_absolute_offset,
-            rg_out_match_submatches
-          }
-
-      parseEndJSON =
-        JSON.withObject "RgOutEnd" $ \j -> do
-          rg_out_end_path <- j JSON..: fromString "path"
-          rg_out_end_stats <- j JSON..: fromString "stats"
-          pure RgOutEnd{
-              rg_out_end_path,
-              rg_out_end_stats
-            }
-
-      parseSummaryJSON =
-        JSON.withObject "RgOutSummary" $ \j -> do
-          rg_out_summary_elapsed_total <- j JSON..: fromString "elapsed_total"
-          rg_out_summary_stats <- j JSON..: fromString "stats"
-          pure RgOutSummary{
-              rg_out_summary_elapsed_total,
-              rg_out_summary_stats
-            }
-
-data RgOutSubmatch =
-  RgOutSubmatch {
-    -- rg_out_submatch_match :: !RgOutData,
-    rg_out_submatch_start :: !Int,
-    rg_out_submatch_end :: !Int
-  }
-
-instance JSON.FromJSON RgOutSubmatch where
-  parseJSON =
-    JSON.withObject "RgOutSubmatch" $ \j -> do
-      -- rg_out_submatch_match <- j JSON..: fromString "match"
-      rg_out_submatch_start <- j JSON..: fromString "start"
-      rg_out_submatch_end <- j JSON..: fromString "end"
-      pure RgOutSubmatch{
-          -- rg_out_submatch_match,
-          rg_out_submatch_start,
-          rg_out_submatch_end
-        }
-
-data RgOutStats =
-  RgOutStats {
-    rg_out_stats_elapsed :: !RgOutDuration,
-    rg_out_stats_searches :: !Int,
-    rg_out_stats_searches_with_match :: !Int,
-    rg_out_stats_bytes_searched :: !Int,
-    rg_out_stats_bytes_printed :: !Int,
-    rg_out_stats_matched_lines :: !Int,
-    rg_out_stats_matches :: !Int
-  }
-
-instance JSON.FromJSON RgOutStats where
-  parseJSON =
-    JSON.withObject "RgOutStats" $ \j -> do
-      rg_out_stats_elapsed <- j JSON..: fromString "elapsed"
-      rg_out_stats_searches <- j JSON..: fromString "searches"
-      rg_out_stats_searches_with_match <- j JSON..: fromString "searches_with_match"
-      rg_out_stats_bytes_searched <- j JSON..: fromString "bytes_searched"
-      rg_out_stats_bytes_printed <- j JSON..: fromString "bytes_printed"
-      rg_out_stats_matched_lines <- j JSON..: fromString "matched_lines"
-      rg_out_stats_matches <- j JSON..: fromString "matches"
-      pure RgOutStats{
-          rg_out_stats_elapsed,
-          rg_out_stats_searches,
-          rg_out_stats_searches_with_match,
-          rg_out_stats_bytes_searched,
-          rg_out_stats_bytes_printed,
-          rg_out_stats_matched_lines,
-          rg_out_stats_matches
-        }
-
-data RgOutDuration =
-  RgOutDuration {
-    rg_out_duration_human :: !Text,
-    rg_out_duration_nanos :: !Int,
-    rg_out_duration_secs :: !Int
-  }
-
-instance JSON.FromJSON RgOutDuration where
-  parseJSON =
-    JSON.withObject "RgOutDuration" $ \j -> do
-      rg_out_duration_human <- j JSON..: fromString "human"
-      rg_out_duration_nanos <- j JSON..: fromString "nanos"
-      rg_out_duration_secs <- j JSON..: fromString "secs"
-      pure RgOutDuration{
-          rg_out_duration_human,
-          rg_out_duration_nanos,
-          rg_out_duration_secs
-        }
-
-data RgOutData
-  = RgOutDataText !Text
-  | RgOutDataBytes !Text
-
-instance JSON.FromJSON RgOutData where
-  parseJSON =
-    JSON.withObject "RgOutData" $ \j -> do
-      m_rg_text <- j JSON..:? fromString "text"
-      case m_rg_text of
-        Just rg_text -> return (RgOutDataText rg_text)
-        Nothing -> do
-          rg_bytes <- j JSON..: fromString "bytes"
-          return (RgOutDataBytes rg_bytes)
-
---------------------------- Processing rg output -------------------------------
-
-data FileId = FileId !Cabal.PackageId !Text
-  deriving (Eq, Ord)
-
-pprFileId :: FileId -> String
-pprFileId (FileId pkg_id file_path) = Cabal.prettyShow pkg_id ++ ":" ++ Text.unpack file_path
-
-newtype PkgResultMap = PkgResultMap (Map.Map FileId PkgResultFile)
-
-instance Semigroup PkgResultMap where
-  PkgResultMap m1 <> PkgResultMap m2 = PkgResultMap (Map.unionWith (<>) m1 m2)
-
-instance Monoid PkgResultMap where
-  mempty = PkgResultMap Map.empty
-
-encodePkgResult :: FileId -> PkgResultFile -> JSON.Encoding
-encodePkgResult (FileId pkg_id file_path) pkg_result_file =
-  JSON.pairs $
-    JSON.pairStr "type" (JSON.toEncoding "file") <>
-    JSON.pairStr "package" (JSON.toEncoding (Cabal.prettyShow pkg_id)) <>
-    JSON.pairStr "path" (JSON.toEncoding (Text.unpack file_path)) <>
-    JSON.pairStr "lines" (encodePkgResultFile pkg_result_file)
-
--- DList
-newtype PkgResultFile = PkgResultFile ([PkgResultLine] -> [PkgResultLine])
-  deriving (Semigroup, Monoid) via Endo [PkgResultLine]
-
-encodePkgResultFile :: PkgResultFile -> JSON.Encoding
-encodePkgResultFile (PkgResultFile f) =
-  JSON.list encodePkgResultLine (f [])
-
-data PkgResultLine =
-  PkgResultLine {
-    pkg_result_line_number :: !Int,
-    pkg_result_line_parts :: ![PkgResultLinePart]
-  }
-
-encodePkgResultLine :: PkgResultLine -> JSON.Encoding
-encodePkgResultLine
-    PkgResultLine{pkg_result_line_number, pkg_result_line_parts}
-  =
-    JSON.pairs $
-      JSON.pairStr "number" (JSON.toEncoding pkg_result_line_number) <>
-      JSON.pairStr "parts" (JSON.list encodePkgResultLinePart pkg_result_line_parts)
-
-data PkgResultLinePart
-  = PkgResultLinePartContext !Text  -- surrounding text
-  | PkgResultLinePartMatch !Text    -- highlighted part of the match result
-
-encodePkgResultLinePart :: PkgResultLinePart -> JSON.Encoding
-encodePkgResultLinePart p = JSON.pairs (JSON.pairStr part_t (JSON.toEncoding part_s))
-  where
-    (part_t, part_s) = case p of
-      PkgResultLinePartContext s -> ("context", s)
-      PkgResultLinePartMatch s -> ("match", s)
-
-splitPkgId :: Text -> Either Text FileId
-splitPkgId s =
-  let (pkg_id_str, slash_path) = Text.break (== '/') s
-  in case Cabal.simpleParsec (Text.unpack pkg_id_str) of
-    Nothing -> Left (Text.pack ("bad package id in the file path: " ++ show s))
-    Just pkg_id -> Right (FileId pkg_id (Text.drop 1 slash_path))
-
-data ProcessRg
-  = ProcessRgYield !Text {- lazy tail -} ProcessRg
-  | ProcessRgPause {- lazy tail -} ProcessRg
-  | ProcessRgRequest !(RgOut -> ProcessRg)
-  | ProcessRgFail !Text
-  | ProcessRgComplete !Int
-
-processRg :: ProcessRg
-processRg = processRgOut' mempty
-
-processRgOut' :: PkgResultMap -> ProcessRg
-processRgOut' pkg_result_map = ProcessRgRequest (processRgOut pkg_result_map)
-
-withSplitPkgId :: Text -> (FileId -> ProcessRg) -> ProcessRg
-withSplitPkgId rg_path cont =
-  case splitPkgId rg_path of
-    Left err -> ProcessRgFail err
-    Right file_id -> cont file_id
-
-withTextPath :: RgOutData -> (Text -> ProcessRg) -> ProcessRg
-withTextPath (RgOutDataBytes _) _ = ProcessRgFail (Text.pack "Invalid file path")
-withTextPath (RgOutDataText path) cont = cont path
-
-processRgOut :: PkgResultMap -> RgOut -> ProcessRg
-processRgOut pkg_result_map rg_out
-
-  | RgOutBegin{rg_out_begin_path} <- rg_out
-  = withTextPath rg_out_begin_path $ \path ->
-    withSplitPkgId path $ \file_id -> do
-    let pkg_result_map' = initPkgResultFile file_id pkg_result_map
-    processRgOut' pkg_result_map'
-
-  | RgOutEnd{rg_out_end_path} <- rg_out
-  = withTextPath rg_out_end_path $ \path ->
-    withSplitPkgId path $ \file_id ->
-    takePkgResultFile file_id pkg_result_map $ \pkg_res pkg_result_map' -> do
-    let pkg_res_json = jsonEncodingToText (encodePkgResult file_id pkg_res)
-    ProcessRgYield pkg_res_json (processRgOut' pkg_result_map')
-
-  | RgOutMatch{
-      rg_out_match_path,
-      rg_out_match_lines,
-      rg_out_match_line_number,
-      rg_out_match_submatches
-    } <- rg_out
-  = withTextPath rg_out_match_path $ \path ->
-    withSplitPkgId path $ \file_id ->
-    case rg_out_match_lines of
-      RgOutDataBytes _ ->
-        -- skip non-UTF8 matches
-        ProcessRgPause (processRgOut' pkg_result_map)
-      RgOutDataText match_lines -> do
-        let pkg_result_line =
-              mkPkgResultLine
-                rg_out_match_line_number
-                match_lines
-                rg_out_match_submatches
-        let pkg_result_map' =
-              addLineToPkgResultFile
-                file_id
-                pkg_result_line
-                pkg_result_map
-        let pause | null rg_out_match_submatches = id
-                  | otherwise = ProcessRgPause
-        pause (processRgOut' pkg_result_map')
-
-  | RgOutSummary{rg_out_summary_stats} <- rg_out
-  = ProcessRgComplete (rg_out_stats_matches rg_out_summary_stats)
-
-mkPkgResultLine
-  :: Int
-  -> Text
-  -> [RgOutSubmatch]
-  -> PkgResultLine
-mkPkgResultLine line_number line all_submatches =
-    PkgResultLine {
-      pkg_result_line_number = line_number,
-      pkg_result_line_parts = filterOut isEmptyPkgResultLinePart (go 0 all_submatches)
-    }
-  where
-    raw_str = Text.encodeUtf8 line
-    slice n m = Text.decodeUtf8 (sliceByteString n m raw_str)
-
-    go :: Int -> [RgOutSubmatch] -> [PkgResultLinePart]
-    go last_pos (submatch:submatches)
-      | RgOutSubmatch{rg_out_submatch_start, rg_out_submatch_end} <- submatch
-      = PkgResultLinePartContext (slice last_pos rg_out_submatch_start) :
-        PkgResultLinePartMatch (slice rg_out_submatch_start rg_out_submatch_end) :
-        go rg_out_submatch_end submatches
-    go last_pos [] =
-      [PkgResultLinePartContext (Text.decodeUtf8 (ByteString.drop last_pos raw_str))]
-
-sliceByteString :: Int -> Int -> ByteString -> ByteString
-sliceByteString n m s = ByteString.take (m-n) (ByteString.drop n s)
-
-filterOut :: (a -> Bool) -> [a] -> [a]
-filterOut p = filter (not . p)
-
-isEmptyPkgResultLinePart :: PkgResultLinePart -> Bool
-isEmptyPkgResultLinePart (PkgResultLinePartContext t) = Text.null t
-isEmptyPkgResultLinePart (PkgResultLinePartMatch t) = Text.null t
-
-initPkgResultFile
-  :: FileId
-  -> PkgResultMap
-  -> PkgResultMap
-initPkgResultFile file_id (PkgResultMap m) =
-  PkgResultMap (Map.insert file_id (mempty @PkgResultFile) m)
-
-addLineToPkgResultFile
-  :: FileId
-  -> PkgResultLine
-  -> PkgResultMap
-  -> PkgResultMap
-addLineToPkgResultFile file_id pkg_result_line (PkgResultMap m) =
-  PkgResultMap (Map.adjust (<> PkgResultFile (pkg_result_line:)) file_id m)
-
-takePkgResultFile
-  :: FileId
-  -> PkgResultMap
-  -> (PkgResultFile -> PkgResultMap -> ProcessRg)
-  -> ProcessRg
-takePkgResultFile file_id (PkgResultMap m) cont =
-  case Map.lookup file_id m of
-    Nothing -> ProcessRgFail (Text.pack ("file not in the result map: " ++ pprFileId file_id))
-    Just pkg_result_file -> cont pkg_result_file (PkgResultMap (Map.delete file_id m))
 
 viewFile :: Config -> [String] -> IO (Maybe H.Html)
 viewFile config userstring = runMaybeT $ do
