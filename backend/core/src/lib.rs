@@ -263,12 +263,9 @@ fn trim_line_terminator(line: &[u8]) -> &[u8] {
     line.strip_suffix(b"\n").unwrap_or(line)
 }
 
-struct FileResult {
-    matched_lines: u64,
-    matches: u64,
-}
-
-fn search_next(search: &mut Search) -> Result<Option<FileResult>, String> {
+/// Returns the number of matches in the next matching file, whose JSON encoding
+/// is left in `search.output`.
+fn search_next(search: &mut Search) -> Result<Option<u64>, String> {
     let matcher = match &search.matcher {
         Ok(m) => m,
         Err(e) => return Err(e.clone()),
@@ -294,10 +291,7 @@ fn search_next(search: &mut Search) -> Result<Option<FileResult>, String> {
                 out.extend_from_slice(b",\"lines\":[");
                 out.extend_from_slice(&sink.lines);
                 out.extend_from_slice(b"]}");
-                return Ok(Some(FileResult {
-                    matched_lines: sink.matched_lines,
-                    matches: sink.matches,
-                }));
+                return Ok(Some(sink.matches));
             }
             if scanned >= SEARCH_BUDGET {
                 return Ok(None);
@@ -398,7 +392,7 @@ pub unsafe extern "C" fn hs_search_free(search: *mut Search) {
 
 /// Advance the search. Returns one of:
 ///   SEARCH_FILE: a matching file was found; `out`/`out_len` point to its
-///     JSON encoding, `matched_lines` and `matches` are set.
+///     JSON encoding, `matches` is set.
 ///   SEARCH_PENDING: the budget was exhausted; call again.
 ///   SEARCH_DONE: no more results.
 ///   SEARCH_ERROR: `out`/`out_len` point to the error message.
@@ -408,17 +402,15 @@ pub unsafe extern "C" fn hs_search_next(
     search: *mut Search,
     out: *mut *const u8,
     out_len: *mut usize,
-    matched_lines: *mut u64,
     matches: *mut u64,
 ) -> c_int {
     let search = unsafe { &mut *search };
     // See Note [Panics]
     match no_panic("searching", Err("internal error".to_owned()), || search_next(search)) {
-        Ok(Some(r)) => unsafe {
+        Ok(Some(n)) => unsafe {
             *out = search.output.as_ptr();
             *out_len = search.output.len();
-            *matched_lines = r.matched_lines;
-            *matches = r.matches;
+            *matches = n;
             SEARCH_FILE
         },
         Ok(None) if search_is_done(search) => SEARCH_DONE,
@@ -480,12 +472,12 @@ mod tests {
             let failures = hs_corpus_update(corpus, dir_str.as_ptr().cast(), dir_str.len(), ids.as_ptr().cast(), ids.len());
             assert_eq!(failures, 1); // missing-1
             let search = hs_search_new(corpus, pattern.as_ptr().cast(), pattern.len());
-            let (mut out, mut out_len, mut matched_lines, mut matches) = (std::ptr::null(), 0, 0, 0);
+            let (mut out, mut out_len, mut matches) = (std::ptr::null(), 0, 0);
             macro_rules! next {
-                () => { hs_search_next(search, &mut out, &mut out_len, &mut matched_lines, &mut matches) };
+                () => { hs_search_next(search, &mut out, &mut out_len, &mut matches) };
             }
             assert_eq!(next!(), SEARCH_FILE);
-            assert_eq!((matched_lines, matches), (1, 3)); // same as rg, which counts empty matches
+            assert_eq!(matches, 3); // same as rg, which counts empty matches
             let json = std::str::from_utf8(std::slice::from_raw_parts(out, out_len)).unwrap();
             assert_eq!(
                 json,

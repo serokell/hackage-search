@@ -22,6 +22,7 @@ import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
 import Data.Word (Word8, Word64)
+import GHC.Clock (getMonotonicTime)
 import Foreign.C.Types (CChar, CInt(..), CSize(..))
 import Foreign.Marshal.Alloc (alloca)
 import Foreign.Ptr (Ptr, castPtr)
@@ -89,7 +90,7 @@ foreign import ccall safe "hs_search_free"
   c_search_free :: Ptr SearchObj -> IO ()
 
 foreign import ccall safe "hs_search_next"
-  c_search_next :: Ptr SearchObj -> Ptr (Ptr Word8) -> Ptr CSize -> Ptr Word64 -> Ptr Word64 -> IO CInt
+  c_search_next :: Ptr SearchObj -> Ptr (Ptr Word8) -> Ptr CSize -> Ptr Word64 -> IO CInt
 
 withUtf8 :: String -> (Ptr CChar -> CSize -> IO a) -> IO a
 withUtf8 s k =
@@ -117,7 +118,7 @@ corpusStats (Corpus corpus) =
     CorpusStats <$> peek p_packages <*> peek p_files <*> peek p_bytes
 
 data SearchStep
-  = SearchFile !Text !Int !Int  -- JSON-encoded result, matched lines, matches
+  = SearchFile !Text !Int !Int  -- JSON-encoded result, its size in bytes, matches
   | SearchPending               -- See Note [Search budget] in backend/core/src/lib.rs
   | SearchDone
   | SearchError !Text
@@ -129,23 +130,22 @@ withSearch (Corpus corpus) search_pattern k =
     c_search_free $ \search ->
   alloca $ \p_out ->
   alloca $ \p_out_len ->
-  alloca $ \p_matched_lines ->
   alloca $ \p_matches -> do
     let read_out = do
           out <- peek p_out
           out_len <- peek p_out_len
           -- copy: the buffer is only valid until the next call
           bs <- ByteString.packCStringLen (castCChar out, fromIntegral out_len)
-          return (Text.decodeUtf8 bs)
+          return (Text.decodeUtf8 bs, ByteString.length bs)
         next = do
-          r <- c_search_next search p_out p_out_len p_matched_lines p_matches
+          r <- c_search_next search p_out p_out_len p_matches
           case r of
             0 -> return SearchDone
-            1 -> SearchFile <$> read_out
-                   <*> fmap fromIntegral (peek p_matched_lines)
-                   <*> fmap fromIntegral (peek p_matches)
+            1 -> do
+              (file_json, size) <- read_out
+              SearchFile file_json size . fromIntegral <$> peek p_matches
             2 -> return SearchPending
-            _ -> SearchError <$> read_out
+            _ -> SearchError . fst <$> read_out
     k next
   where
     castCChar :: Ptr Word8 -> Ptr CChar
@@ -156,24 +156,33 @@ withSearch (Corpus corpus) search_pattern k =
 searchCorpus :: Corpus -> String -> SourceT IO Text
 searchCorpus corpus search_pattern =
   SourceT $ \k ->
-  withSearch corpus search_pattern $ \next ->
-  let go i total = Effect $ do
+  withSearch corpus search_pattern $ \next -> do
+  start <- getMonotonicTime
+  let go sent total = Effect $ do
         step <- next
         case step of
-          SearchPending -> return (go i total)
+          SearchPending -> return (go sent total)
           SearchDone -> return (Yield (jsonEncodeSummary total) Stop)
           SearchError err -> return (Yield (jsonEncodeErr err) Stop)
-          SearchFile file_json matched_lines matches -> do
-            let i' = i + matched_lines
-            threadDelay (sum (map slowdown [i .. i'-1]) * 1000) -- See Note [Rate limiting]
-            return (Yield file_json (go i' (total + matches)))
-  in
-    k (go 0 0)
+          SearchFile file_json size matches -> do
+            let sent' = sent + size
+            now <- getMonotonicTime
+            threadDelay (throttle (now - start) sent') -- See Note [Rate limiting]
+            return (Yield file_json (go sent' (total + matches)))
+  k (go 0 0)
 
--- Input: iteration number (one per matched line)
--- Output: delay in milliseconds
-slowdown :: Int -> Int
-slowdown i = min 1000 (i `quot` 100)
+-- Bytes of results sent without delay, then the rate (in bytes per second) at
+-- which the rest is sent. See Note [Rate limiting]
+rateLimitBurst, rateLimitRate :: Int
+rateLimitBurst = 10 * 1000 * 1000
+rateLimitRate = 1000 * 1000
+
+-- Input: seconds since the search started, bytes sent including the next result
+-- Output: delay in microseconds before sending it
+throttle :: Double -> Int -> Int
+throttle elapsed sent = max 0 (round ((due - elapsed) * 1000000))
+  where
+    due = fromIntegral (max 0 (sent - rateLimitBurst)) / fromIntegral rateLimitRate
 
 {- Note [Rate limiting]
 ~~~~~~~~~~~~~~~~~~~~~~~
@@ -184,8 +193,12 @@ the results will be very CPU-intensive. And that's bad for several reasons:
   2. We don't want to expose a denial-of-service attack surface
   3. The user can't possibly read the results that fast anyway
 
-We mitigate the issue by waiting for longer and longer periods of time for
-every next result.
+We mitigate the issue by limiting how fast results are sent: the first
+'rateLimitBurst' bytes (about 10 MB) go out as fast as the search produces
+them, and the rest at 'rateLimitRate' (1 MB/s, i.e. another 10 MB every 10 s).
+The size of a result is the length of its JSON encoding. The delay is measured
+against the time since the search started, so time spent searching counts
+towards it.
 -}
 
 hackageSearchServer :: Config -> Corpus -> Server HackageSearchAPI
