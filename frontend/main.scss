@@ -28,8 +28,31 @@ body {
 
 header {
   display: flex;
-  justify-content: flex-end;
+  justify-content: space-between;
+  align-items: center;
   padding: 20px;
+}
+
+#git-rev, #git-rev:visited {
+  display: flex;
+  align-items: center;
+  gap: 0.5em;
+  color: $neutral-color;
+  text-decoration: none;
+}
+
+#git-rev:hover {
+  color: $bright-color;
+}
+
+#github-logo {
+  width: 1em;
+  height: 1em;
+  fill: black;
+}
+
+#git-rev:hover #github-logo {
+  fill: currentColor;
 }
 
 #logo {

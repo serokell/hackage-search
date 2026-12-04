@@ -1,6 +1,7 @@
 { pkgs
 , servant-prometheus
 , hc ? "ghc910"
+, rev ? "dev"
 }:
 
 let
@@ -95,7 +96,8 @@ rec {
         mkdir -p "$out/html"
         runghc "$src/Build.hs" \
           --src "$src" \
-          --out "$out/html/index.html"
+          --out "$out/html/index.html" \
+          --rev "${rev}"
         cp "$src/favicon.svg" "$out/html/favicon.svg"
         mkdir -p "$out/fonts"
         cp -r "$src/assets/fonts" "$out/"
