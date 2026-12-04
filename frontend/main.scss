@@ -35,8 +35,9 @@ header {
 
 #git-rev, #git-rev:visited {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   gap: 0.5em;
+  font-family: monospace;
   color: $neutral-color;
   text-decoration: none;
 }
@@ -48,6 +49,10 @@ header {
 #github-logo {
   width: 1em;
   height: 1em;
+  // Sits on the baseline; shift it down so it is centered on the digits.
+  position: relative;
+  top: 0.15em;
+  top: calc((1em - 1cap) / 2);
   fill: black;
 }
 
