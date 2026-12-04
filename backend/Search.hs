@@ -22,6 +22,9 @@ import qualified Data.Streaming.Network
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
+import Data.IORef (IORef, atomicWriteIORef, newIORef, readIORef)
+import Data.List (stripPrefix)
+import Data.Maybe (catMaybes, listToMaybe)
 import Data.Word (Word8, Word64)
 import GHC.Clock (getMonotonicTime)
 import Foreign.C.Types (CChar, CInt(..), CSize(..))
@@ -43,7 +46,9 @@ import Servant.Types.SourceT (SourceT(..), StepT(..), source)
 import System.FilePath ((</>))
 import qualified System.FilePath as FilePath
 import System.IO (hPutStrLn, readFile, stderr)
+import System.Exit (exitFailure)
 import System.IO.Error (isDoesNotExistError)
+import Text.Read (readMaybe)
 import qualified Text.Blaze.Html5 as H
 import qualified Text.Blaze.Html5.Attributes as H.A
 
@@ -80,6 +85,9 @@ foreign import ccall unsafe "hs_corpus_new"
 foreign import ccall safe "hs_corpus_update"
   c_corpus_update :: Ptr CorpusObj -> Ptr CChar -> CSize -> Ptr CChar -> CSize -> IO CSize
 
+foreign import ccall safe "hs_corpus_memory_needed"
+  c_corpus_memory_needed :: Ptr CChar -> CSize -> Ptr CChar -> CSize -> IO Word64
+
 foreign import ccall unsafe "hs_corpus_stats"
   c_corpus_stats :: Ptr CorpusObj -> Ptr Word64 -> Ptr Word64 -> Ptr Word64 -> IO ()
 
@@ -107,6 +115,14 @@ updateCorpus (Corpus corpus) packages_dir package_ids =
   withUtf8 packages_dir $ \dir_ptr dir_len ->
   withUtf8 (unlines package_ids) $ \ids_ptr ids_len ->
   fmap fromIntegral (c_corpus_update corpus dir_ptr dir_len ids_ptr ids_len)
+
+-- An estimate of the memory needed for a corpus with the given packages, in
+-- bytes. It doesn't read the files, only their sizes.
+corpusMemoryNeeded :: FilePath -> [String] -> IO Word64
+corpusMemoryNeeded packages_dir package_ids =
+  withUtf8 packages_dir $ \dir_ptr dir_len ->
+  withUtf8 (unlines package_ids) $ \ids_ptr ids_len ->
+  c_corpus_memory_needed dir_ptr dir_len ids_ptr ids_len
 
 data CorpusStats = CorpusStats { stats_packages, stats_files, stats_bytes :: !Word64 }
 
@@ -158,13 +174,28 @@ withSearch slots (Corpus corpus) search_pattern k =
 
 --------------------------------------------------------------------------------
 
-searchCorpus :: QSem -> Corpus -> String -> SourceT IO Text
-searchCorpus slots corpus search_pattern
+data SearchEnv = SearchEnv
+  { envCorpus :: Corpus
+  , envReady :: IORef Bool  -- whether the corpus has been loaded, see Note [Startup]
+  , envSlots :: QSem        -- See Note [Search limits]
+  }
+
+searchCorpus :: SearchEnv -> String -> SourceT IO Text
+searchCorpus SearchEnv{envCorpus, envReady, envSlots} search_pattern
   | length search_pattern > maxPatternLength = -- See Note [Search limits]
       source [jsonEncodeErr (Text.pack ("The query is longer than " ++ show maxPatternLength ++ " characters"))]
   | otherwise =
-  SourceT $ \k ->
-  withSearch slots corpus search_pattern $ \next -> do
+      SourceT $ \k -> do
+        ready <- readIORef envReady -- See Note [Startup]
+        if ready
+          then withSearch envSlots envCorpus search_pattern (\next -> searchResults next >>= k)
+          else k (Yield still_loading Stop)
+  where
+    still_loading = jsonEncodeErr (Text.pack "The search index is still loading, please try again in a minute")
+
+-- Stream the results of a search, followed by a summary or an error.
+searchResults :: IO SearchStep -> IO (StepT IO Text)
+searchResults next = do
   start <- getMonotonicTime
   let time_limit = fromIntegral searchTimeLimit
       timed_out = jsonEncodeErr (Text.pack ("The search took longer than " ++ show searchTimeLimit ++ " seconds"))
@@ -182,7 +213,7 @@ searchCorpus slots corpus search_pattern
               -- See Note [Rate limiting]; don't sleep past the time limit.
               sleepSeconds (min (throttle elapsed' sent') (time_limit - elapsed'))
               return (Yield file_json (go sent' (total + matches)))
-  k (go 0 0)
+  return (go 0 0)
 
 -- See Note [Search limits]
 maxPatternLength, searchTimeLimit :: Int
@@ -249,11 +280,11 @@ against the time since the search started, so time spent searching counts
 towards it.
 -}
 
-hackageSearchServer :: Config -> QSem -> Corpus -> Server HackageSearchAPI
-hackageSearchServer config slots corpus =
+hackageSearchServer :: Config -> SearchEnv -> Server HackageSearchAPI
+hackageSearchServer config env =
   serveMetrics :<|> searchH :<|> viewfileH :<|> frontendH
   where
-    searchH q = return (searchCorpus slots corpus q)
+    searchH q = return (searchCorpus env q)
     viewfileH q = do
       mResult <- liftIO (viewFile config q)
       case mResult of
@@ -305,9 +336,9 @@ retryIf p (n, d) act = go n
 {- Note [Corpus refresh]
 ~~~~~~~~~~~~~~~~~~~~~~~~
 The contents of all packages listed in the manifest are kept in memory by the
-Rust core. The corpus is loaded before the server starts accepting requests,
-and then a background thread polls the manifest and updates the corpus
-whenever the downloader changes it. Only new packages are read from disk on an
+Rust core. A background thread loads the corpus when the server starts (see
+Note [Startup]), then polls the manifest and updates the corpus whenever the
+downloader changes it. Only new packages are read from disk on an
 update; see Note [Corpus snapshots] in backend/core/src/lib.rs.
 
 Searches that are in progress during an update continue to use the old
@@ -322,10 +353,11 @@ systemd then restarts the service.
 manifestPollInterval :: Int
 manifestPollInterval = to_micro 60
 
--- Returns the package ids the corpus is in sync with.
-refreshCorpus :: Config -> Corpus -> [String] -> IO [String]
+-- Returns the package ids the corpus is in sync with, or Nothing if the manifest
+-- couldn't be read.
+refreshCorpus :: Config -> Corpus -> [String] -> IO (Maybe [String])
 refreshCorpus config corpus loaded_ids =
-  handle on_error $ do
+  handle on_error $ fmap Just $ do
     package_ids <- readManifest config
     if package_ids == loaded_ids then return loaded_ids else do
       logMsg ("Loading packages (" ++ show (length package_ids) ++ " in the manifest)")
@@ -337,16 +369,108 @@ refreshCorpus config corpus loaded_ids =
               (if failures > 0 then ", " ++ show failures ++ " failed to load" else ""))
       return package_ids
   where
-    on_error :: IOException -> IO [String]
+    on_error :: IOException -> IO (Maybe [String])
     on_error e = do
       logMsg ("Could not read the manifest: " ++ show e)
-      return loaded_ids
+      return Nothing
 
-watchManifest :: Config -> Corpus -> [String] -> IO ()
-watchManifest config corpus loaded_ids = do
-  threadDelay manifestPollInterval
-  loaded_ids' <- refreshCorpus config corpus loaded_ids
-  watchManifest config corpus loaded_ids'
+watchManifest :: Config -> SearchEnv -> IO ()
+watchManifest config SearchEnv{envCorpus, envReady} = go []
+  where
+    go loaded_ids = do
+      m_package_ids <- refreshCorpus config envCorpus loaded_ids
+      loaded_ids' <- case m_package_ids of
+        Nothing -> return loaded_ids
+        Just package_ids -> do
+          atomicWriteIORef envReady True
+          return package_ids
+      threadDelay manifestPollInterval
+      go loaded_ids'
+
+{- Note [Startup]
+~~~~~~~~~~~~~~~~~
+Loading the corpus into memory takes a while (seconds when the files are in
+the page cache, longer from a cold disk), so the server creates its socket
+right away and loads the corpus in the background. Until the first load
+finishes, searches respond with an error asking to try again.
+
+But if there isn't enough memory for the corpus, we'd rather fail to start,
+so that deploy-rs rolls back to the previous version, than crash after
+starting. So before creating the socket, 'checkMemory' estimates the memory
+needed from the sizes of the files to load (without reading them), and exits
+if it exceeds the memory available, as reported by the kernel (MemAvailable)
+and the service's cgroup (memory.max), whichever is lower. The old server
+process is already stopped by then: systemd stops it before starting the new
+one, so its memory counts as available.
+
+The check has to be quick: the service unit (managed outside this repository)
+expects the socket to exist 5 seconds after the start. It only reads file
+sizes, in parallel, which takes well under that when the file metadata is
+cached.
+-}
+
+-- Runtime overhead on top of the corpus and the result cache.
+memoryHeadroom :: Word64
+memoryHeadroom = 256 * 1024 * 1024
+
+-- Exits if there isn't enough memory to load the corpus. See Note [Startup]
+checkMemory :: Config -> IO ()
+checkMemory config = do
+  package_ids <- readManifest config `catch` \e -> do
+    logMsg ("Could not read the manifest: " ++ show (e :: IOException))
+    return []
+  needed <- (+ memoryHeadroom) <$> corpusMemoryNeeded (packagesPath config) package_ids
+  m_available <- availableMemory
+  logMsg ("Memory needed: " ++ showMiB needed ++ ", available: " ++ maybe "unknown" showMiB m_available)
+  case m_available of
+    Just available | needed > available -> do
+      logMsg "Not enough memory to load the corpus"
+      exitFailure
+    _ -> return ()
+  where
+    showMiB n = show (n `quot` (1024 * 1024)) ++ " MiB"
+
+-- The lower of the kernel's estimate of available memory and the headroom
+-- under the cgroup's memory limit, if either is known.
+availableMemory :: IO (Maybe Word64)
+availableMemory = do
+  system <- tryRead (memAvailable <$> readSmallFile "/proc/meminfo")
+  cgroup <- tryRead cgroupHeadroom
+  return $ case catMaybes [system, cgroup] of
+    [] -> Nothing
+    xs -> Just (minimum xs)
+  where
+    tryRead :: IO (Maybe Word64) -> IO (Maybe Word64)
+    tryRead act = act `catch` \e -> const (return Nothing) (e :: IOException)
+
+-- Parses the MemAvailable line of /proc/meminfo, e.g. "MemAvailable: 123 kB".
+memAvailable :: String -> Maybe Word64
+memAvailable s =
+  listToMaybe
+    [ kb * 1024
+    | ["MemAvailable:", n, "kB"] <- map words (lines s)
+    , Just kb <- [readMaybe n] ]
+
+-- memory.max minus memory.current for our cgroup (v2), unless unlimited.
+cgroupHeadroom :: IO (Maybe Word64)
+cgroupHeadroom = do
+  self <- readSmallFile "/proc/self/cgroup"
+  case [ path | Just path <- map (stripPrefix "0::") (lines self) ] of
+    [path] -> do
+      let dir = "/sys/fs/cgroup" ++ path
+      limit <- readMaybe <$> readSmallFile (dir </> "memory.max")    -- "max" if unlimited
+      current <- readMaybe <$> readSmallFile (dir </> "memory.current")
+      return $ do
+        l <- limit
+        c <- current
+        Just (if c >= l then 0 else l - c)
+    _ -> return Nothing
+
+readSmallFile :: FilePath -> IO String
+readSmallFile path = do
+  s <- System.IO.readFile path
+  _ <- evaluate (length s)
+  return s
 
 logMsg :: String -> IO ()
 logMsg = hPutStrLn stderr
@@ -389,13 +513,15 @@ main = do
     Opt.execParser $
       Opt.info (configOptP <**> Opt.helper)
         (Opt.fullDesc <> Opt.header "Hackage Search")
+  checkMemory config -- See Note [Startup]
   corpus <- newCorpus
-  loaded_ids <- refreshCorpus config corpus []  -- See Note [Corpus refresh]
+  ready <- newIORef False
   slots <- newQSem =<< getNumCapabilities -- See Note [Search limits]
+  let env = SearchEnv{envCorpus = corpus, envReady = ready, envSlots = slots}
   mtrs <- register $ meters hackageSearchAPI
-  race_ (watchManifest config corpus loaded_ids) $
+  race_ (watchManifest config env) $ -- See Note [Corpus refresh]
     runServer configBindTarget . monitorServant mtrs . serve hackageSearchAPI $
-      hackageSearchServer config slots corpus
+      hackageSearchServer config env
 
 data BindTarget
   = BindOnPort Int
