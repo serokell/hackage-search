@@ -153,7 +153,15 @@ to simply call it again.
 A search runs on the calling thread only: the server handles many clients at
 once, and they keep the cores busy as it is.
 */
-const SEARCH_BUDGET: usize = 32 * 1024 * 1024;
+const SEARCH_BUDGET: usize = mebibytes(32);
+
+const fn mebibytes(n: usize) -> usize {
+    n * 1024 * 1024
+}
+
+const fn megabytes(n: usize) -> usize {
+    n * 1000 * 1000
+}
 
 /* Note [Result cache]
 ~~~~~~~~~~~~~~~~~~~~~~
@@ -177,8 +185,8 @@ it costs about as much as rendering its output.
     update. A search that started before an update doesn't populate the new
     cache.
 */
-const CACHE_OUTPUT_MAX: usize = 10 * 1000 * 1000;
-const CACHE_CAPACITY: usize = 400 * 1024 * 1024;
+const CACHE_OUTPUT_MAX: usize = megabytes(10);
+const CACHE_CAPACITY: usize = mebibytes(400);
 
 /// A file in a snapshot: indices into `Snapshot::packages` and `Package::files`.
 #[derive(Clone, Copy)]
@@ -282,6 +290,11 @@ fn build_matcher(pattern: &str) -> Result<RegexMatcher, String> {
         RegexMatcherBuilder::new()
             .line_terminator(Some(b'\n'))
             .ban_byte(Some(0))
+            // grep-regex defaults to ripgrep's generous limits (100 MiB and
+            // 1000 MiB); use those of the regex crate instead, since patterns
+            // come from untrusted users. See Note [Search limits] in Search.hs
+            .size_limit(mebibytes(10))
+            .dfa_size_limit(mebibytes(2))
             .build(pattern)
             .map_err(|e| e.to_string())
     })
