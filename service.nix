@@ -89,11 +89,21 @@ in {
           Restart = mkDefault "on-failure";
           RestartSec = mkDefault 10;
 
+          # The socket is created once the corpus is loaded into memory, which
+          # can take a while. If loading fails (e.g. runs out of memory), the
+          # unit fails to start, and deploy-rs rolls back.
           ExecStartPost =
             if isNull cfg.socket
             then null
-            else pkgs.writeShellScript "chmod-socket"
-              "sleep 5; chmod 777 ${cfg.socket}";
+            else pkgs.writeShellScript "chmod-socket" ''
+              for _ in {1..300}; do
+                if [ -S ${cfg.socket} ]; then exec chmod 777 ${cfg.socket}; fi
+                sleep 1
+              done
+              echo "${cfg.socket} did not appear in 300 seconds" >&2
+              exit 1
+            '';
+          TimeoutStartSec = 330;
 
           CacheDirectory = "hackage-search";
           RuntimeDirectory =
