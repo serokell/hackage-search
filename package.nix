@@ -1,6 +1,6 @@
 { pkgs
 , servant-prometheus
-, hc ? "ghc94"
+, hc ? "ghc910"
 }:
 
 let
