@@ -5,7 +5,7 @@
 //! ripgrep's own libraries (grep-regex, grep-searcher), so the regex dialect
 //! and line-oriented matching semantics are the same as in `rg`.
 //!
-//! See Note [Corpus snapshots] and Note [Search budget].
+//! See Note [Corpus snapshots], Note [Search budget] and Note [Result cache].
 
 #![allow(clippy::missing_safety_doc)] // the C ABI is documented in Search.hs
 
@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use grep_matcher::Matcher;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
+use lru::LruCache;
 use rayon::prelude::*;
 
 /* Note [Corpus snapshots]
@@ -49,22 +50,24 @@ struct Package {
 
 #[derive(Default)]
 struct Snapshot {
+    generation: u64, // incremented on every update
     packages: Vec<Arc<Package>>,
 }
 
 pub struct Corpus {
     current: Mutex<Arc<Snapshot>>,
+    cache: Mutex<Cache>, // See Note [Result cache]
+}
+
+// Locks are never held across code that can panic, but don't turn a poisoned
+// mutex into a panic on every subsequent call either.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Corpus {
-    // The lock is never held across code that can panic, but don't turn a
-    // poisoned mutex into a panic on every subsequent call either.
-    fn lock(&self) -> MutexGuard<'_, Arc<Snapshot>> {
-        self.current.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     fn snapshot(&self) -> Arc<Snapshot> {
-        self.lock().clone()
+        lock(&self.current).clone()
     }
 }
 
@@ -132,7 +135,9 @@ fn update(corpus: &Corpus, packages_dir: &Path, ids: &[&str]) -> usize {
             }
         })
         .collect();
-    *corpus.lock() = Arc::new(Snapshot { packages });
+    let generation = old.generation + 1;
+    *lock(&corpus.current) = Arc::new(Snapshot { generation, packages });
+    lock(&corpus.cache).reset(generation);
     failures.into_inner()
 }
 
@@ -144,38 +149,166 @@ client disconnects, the Haskell thread would only notice after the call
 returns. To keep cancellation responsive, `hs_search_next` gives up after
 scanning SEARCH_BUDGET bytes and returns SEARCH_PENDING; the caller is expected
 to simply call it again.
+
+A search runs on the calling thread only: the server handles many clients at
+once, and they keep the cores busy as it is.
 */
 const SEARCH_BUDGET: usize = 32 * 1024 * 1024;
+
+/* Note [Result cache]
+~~~~~~~~~~~~~~~~~~~~~~
+Searches whose output is small enough are cached, keyed by the pattern. An
+entry doesn't hold the output itself, only references to the matching files
+(see FileRef); on a cache hit, just those files are searched again to render
+the results. So an entry costs a few bytes per matching file, while replaying
+it costs about as much as rendering its output.
+
+  * Only searches whose output is at most CACHE_OUTPUT_MAX bytes are cached.
+    This is the same as the burst allowance in Note [Rate limiting] in
+    Search.hs, so cached results are always sent without delay. Larger
+    results would gain little from caching, since replaying them would
+    approach the cost of a full search.
+  * The cache holds up to CACHE_CAPACITY bytes (as accounted for by
+    `entry_size`), evicting the least recently used entries.
+  * Only searches that run to completion are cached, not failed or abandoned
+    ones.
+  * A FileRef is only meaningful for the snapshot it came from, so entries are
+    tagged with a snapshot generation, and the cache is cleared on every
+    update. A search that started before an update doesn't populate the new
+    cache.
+*/
+const CACHE_OUTPUT_MAX: usize = 10 * 1000 * 1000;
+const CACHE_CAPACITY: usize = 400 * 1024 * 1024;
+
+/// A file in a snapshot: indices into `Snapshot::packages` and `Package::files`.
+#[derive(Clone, Copy)]
+struct FileRef {
+    package: u32,
+    file: u32,
+}
+
+type CacheEntry = Arc<[FileRef]>;
+
+struct Cache {
+    generation: u64,
+    entries: LruCache<Box<str>, CacheEntry>,
+    size: usize,
+}
+
+fn entry_size(pattern: &str, entry: &CacheEntry) -> usize {
+    const OVERHEAD: usize = 128; // hash table slot, LRU links, allocation headers
+    OVERHEAD + pattern.len() + std::mem::size_of_val(&**entry)
+}
+
+impl Cache {
+    fn new() -> Cache {
+        Cache { generation: 0, entries: LruCache::unbounded(), size: 0 }
+    }
+
+    fn get(&mut self, generation: u64, pattern: &str) -> Option<CacheEntry> {
+        if generation != self.generation {
+            return None;
+        }
+        self.entries.get(pattern).cloned()
+    }
+
+    fn insert(&mut self, generation: u64, pattern: &str, entry: CacheEntry) {
+        if generation != self.generation {
+            return; // the search used an outdated snapshot
+        }
+        self.size += entry_size(pattern, &entry);
+        if let Some(old) = self.entries.put(pattern.into(), entry) {
+            self.size -= entry_size(pattern, &old);
+        }
+        while self.size > CACHE_CAPACITY {
+            let Some((k, v)) = self.entries.pop_lru() else { break };
+            self.size -= entry_size(&k, &v);
+        }
+    }
+
+    fn reset(&mut self, generation: u64) {
+        self.generation = generation;
+        self.entries.clear();
+        self.size = 0;
+    }
+}
 
 const SEARCH_DONE: c_int = 0;
 const SEARCH_FILE: c_int = 1;
 const SEARCH_PENDING: c_int = 2;
 const SEARCH_ERROR: c_int = 3;
 
-pub struct Search {
-    snapshot: Arc<Snapshot>,
-    matcher: Result<RegexMatcher, String>,
-    searcher: Searcher,
-    package_ix: usize,
-    file_ix: usize,
-    output: Vec<u8>, // the JSON-encoded result, valid until the next call
+/// A matching file.
+struct FileResult {
+    file: FileRef,
+    json: Box<[u8]>,
+    matches: u64,
 }
 
-// Equivalent to the relevant subset of `rg --context 2 --json`.
-fn new_search(snapshot: Arc<Snapshot>, pattern: &str) -> Search {
-    let matcher = no_panic("compiling a regex", Err("internal error".to_owned()), || {
+/// Which files a search goes through.
+enum Plan {
+    /// All files in the snapshot, starting from the given position.
+    All { package_ix: usize, file_ix: usize },
+    /// The files from a cache entry, starting from the given position.
+    Listed { files: CacheEntry, ix: usize },
+}
+
+struct Running {
+    matcher: RegexMatcher,
+    searcher: Searcher,
+    plan: Plan,
+    current: Option<FileResult>, // the last returned result
+    // Files returned so far and the size of their output, while it's small
+    // enough to be cached. See Note [Result cache]
+    recording: Option<(Vec<FileRef>, usize)>,
+}
+
+enum State {
+    Running(Box<Running>),
+    Failed(String),
+    Done,
+}
+
+pub struct Search {
+    corpus: &'static Corpus,
+    pattern: Box<str>,
+    snapshot: Arc<Snapshot>,
+    state: State,
+    error: Vec<u8>, // the error message, valid until the next call
+}
+
+fn build_matcher(pattern: &str) -> Result<RegexMatcher, String> {
+    no_panic("compiling a regex", Err("internal error".to_owned()), || {
         RegexMatcherBuilder::new()
             .line_terminator(Some(b'\n'))
             .ban_byte(Some(0))
             .build(pattern)
             .map_err(|e| e.to_string())
-    });
-    let searcher = SearcherBuilder::new()
-        .line_number(true)
-        .before_context(2)
-        .after_context(2)
-        .build();
-    Search { snapshot, matcher, searcher, package_ix: 0, file_ix: 0, output: Vec::new() }
+    })
+}
+
+// Equivalent to the relevant subset of `rg --context 2 --json`.
+fn build_searcher() -> Searcher {
+    SearcherBuilder::new().line_number(true).before_context(2).after_context(2).build()
+}
+
+fn new_search(corpus: &'static Corpus, pattern: &str) -> Search {
+    let snapshot = corpus.snapshot();
+    let cached = lock(&corpus.cache).get(snapshot.generation, pattern);
+    let state = match build_matcher(pattern) {
+        Err(e) => State::Failed(e),
+        Ok(matcher) => State::Running(Box::new(Running {
+            matcher,
+            searcher: build_searcher(),
+            current: None,
+            recording: if cached.is_some() { None } else { Some((Vec::new(), 0)) },
+            plan: match cached {
+                Some(files) => Plan::Listed { files, ix: 0 },
+                None => Plan::All { package_ix: 0, file_ix: 0 },
+            },
+        })),
+    };
+    Search { corpus, pattern: pattern.into(), snapshot, state, error: Vec::new() }
 }
 
 struct FileSink<'a> {
@@ -263,48 +396,113 @@ fn trim_line_terminator(line: &[u8]) -> &[u8] {
     line.strip_suffix(b"\n").unwrap_or(line)
 }
 
-/// Returns the number of matches in the next matching file, whose JSON encoding
-/// is left in `search.output`.
-fn search_next(search: &mut Search) -> Result<Option<u64>, String> {
-    let matcher = match &search.matcher {
-        Ok(m) => m,
-        Err(e) => return Err(e.clone()),
-    };
-    let mut scanned = 0;
-    while let Some(package) = search.snapshot.packages.get(search.package_ix) {
-        while let Some(file) = package.files.get(search.file_ix) {
-            search.file_ix += 1;
-            let contents = &package.data[file.start..file.end];
-            scanned += contents.len();
-            let mut sink = FileSink { matcher, lines: Vec::new(), matched_lines: 0, matches: 0 };
-            search
-                .searcher
-                .search_slice(matcher, contents, &mut sink)
-                .map_err(|e| e.to_string())?;
-            if sink.matched_lines > 0 {
-                let out = &mut search.output;
-                out.clear();
-                out.extend_from_slice(b"{\"type\":\"file\",\"package\":");
-                serde_json::to_writer(&mut *out, &*package.id).unwrap();
-                out.extend_from_slice(b",\"path\":");
-                serde_json::to_writer(&mut *out, &*file.path).unwrap();
-                out.extend_from_slice(b",\"lines\":[");
-                out.extend_from_slice(&sink.lines);
-                out.extend_from_slice(b"]}");
-                return Ok(Some(sink.matches));
-            }
-            if scanned >= SEARCH_BUDGET {
-                return Ok(None);
-            }
-        }
-        search.package_ix += 1;
-        search.file_ix = 0;
+fn search_file(
+    searcher: &mut Searcher,
+    matcher: &RegexMatcher,
+    snapshot: &Snapshot,
+    file_ref: FileRef,
+) -> Result<Option<FileResult>, String> {
+    let package = &snapshot.packages[file_ref.package as usize];
+    let file = &package.files[file_ref.file as usize];
+    let mut sink = FileSink { matcher, lines: Vec::new(), matched_lines: 0, matches: 0 };
+    searcher
+        .search_slice(matcher, &package.data[file.start..file.end], &mut sink)
+        .map_err(|e| e.to_string())?;
+    if sink.matched_lines == 0 {
+        return Ok(None);
     }
-    Ok(None)
+    let mut out = Vec::with_capacity(sink.lines.len() + package.id.len() + file.path.len() + 48);
+    out.extend_from_slice(b"{\"type\":\"file\",\"package\":");
+    serde_json::to_writer(&mut out, &*package.id).unwrap();
+    out.extend_from_slice(b",\"path\":");
+    serde_json::to_writer(&mut out, &*file.path).unwrap();
+    out.extend_from_slice(b",\"lines\":[");
+    out.extend_from_slice(&sink.lines);
+    out.extend_from_slice(b"]}");
+    Ok(Some(FileResult { file: file_ref, json: out.into_boxed_slice(), matches: sink.matches }))
 }
 
-fn search_is_done(search: &Search) -> bool {
-    search.package_ix >= search.snapshot.packages.len()
+impl Running {
+    /// The next file to search, and its size.
+    fn next_file(&mut self, snapshot: &Snapshot) -> Option<(FileRef, usize)> {
+        match &mut self.plan {
+            Plan::All { package_ix, file_ix } => loop {
+                let package = snapshot.packages.get(*package_ix)?;
+                if let Some(file) = package.files.get(*file_ix) {
+                    let file_ref = FileRef { package: *package_ix as u32, file: *file_ix as u32 };
+                    *file_ix += 1;
+                    return Some((file_ref, file.end - file.start));
+                }
+                *package_ix += 1;
+                *file_ix = 0;
+            },
+            Plan::Listed { files, ix } => {
+                let file_ref = *files.get(*ix)?;
+                *ix += 1;
+                let file = &snapshot.packages[file_ref.package as usize].files[file_ref.file as usize];
+                Some((file_ref, file.end - file.start))
+            }
+        }
+    }
+
+    /// Search files until one matches, the budget is exhausted (Ok(None)), or
+    /// there are no more files (also Ok(None)). See Note [Search budget]
+    fn scan(&mut self, snapshot: &Snapshot) -> Result<Option<FileResult>, String> {
+        let mut scanned = 0;
+        while scanned < SEARCH_BUDGET {
+            let Some((file_ref, size)) = self.next_file(snapshot) else { break };
+            scanned += size;
+            if let Some(result) = search_file(&mut self.searcher, &self.matcher, snapshot, file_ref)? {
+                return Ok(Some(result));
+            }
+        }
+        Ok(None)
+    }
+
+    fn is_exhausted(&self, snapshot: &Snapshot) -> bool {
+        match &self.plan {
+            Plan::All { package_ix, .. } => *package_ix >= snapshot.packages.len(),
+            Plan::Listed { files, ix } => *ix >= files.len(),
+        }
+    }
+
+    fn record(&mut self, result: &FileResult) {
+        if let Some((files, output_size)) = &mut self.recording {
+            *output_size += result.json.len();
+            if *output_size > CACHE_OUTPUT_MAX {
+                self.recording = None;
+            } else {
+                files.push(result.file);
+            }
+        }
+    }
+}
+
+enum Next {
+    File { json: *const u8, len: usize, matches: u64 },
+    Pending,
+    Done,
+}
+
+fn search_next(search: &mut Search) -> Result<Next, String> {
+    let running = match &mut search.state {
+        State::Running(running) => running,
+        State::Failed(e) => return Err(std::mem::take(e)),
+        State::Done => return Ok(Next::Done),
+    };
+    let Some(result) = running.scan(&search.snapshot)? else {
+        if !running.is_exhausted(&search.snapshot) {
+            return Ok(Next::Pending);
+        }
+        if let Some((files, _)) = running.recording.take() {
+            lock(&search.corpus.cache).insert(search.snapshot.generation, &search.pattern, files.into());
+        }
+        search.state = State::Done;
+        return Ok(Next::Done);
+    };
+    running.record(&result);
+    let result = running.current.insert(result);
+    Ok(Next::File { json: result.json.as_ptr(), len: result.json.len(), matches: result.matches })
 }
 
 ///////////////////////////////// C ABI ////////////////////////////////////////
@@ -338,7 +536,10 @@ unsafe fn str_arg<'a>(ptr: *const c_char, len: usize) -> std::borrow::Cow<'a, st
 
 #[unsafe(no_mangle)]
 pub extern "C" fn hs_corpus_new() -> *mut Corpus {
-    Box::into_raw(Box::new(Corpus { current: Mutex::new(Arc::new(Snapshot::default())) }))
+    Box::into_raw(Box::new(Corpus {
+        current: Mutex::new(Arc::new(Snapshot::default())),
+        cache: Mutex::new(Cache::new()),
+    }))
 }
 
 /// `ids` is a newline-separated list of package ids.
@@ -380,9 +581,10 @@ pub unsafe extern "C" fn hs_search_new(
     pattern: *const c_char,
     pattern_len: usize,
 ) -> *mut Search {
-    let snapshot = unsafe { &*corpus }.snapshot();
+    // The corpus is never freed.
+    let corpus: &'static Corpus = unsafe { &*corpus };
     let pattern = unsafe { str_arg(pattern, pattern_len) };
-    Box::into_raw(Box::new(new_search(snapshot, &pattern)))
+    Box::into_raw(Box::new(new_search(corpus, &pattern)))
 }
 
 #[unsafe(no_mangle)]
@@ -407,19 +609,19 @@ pub unsafe extern "C" fn hs_search_next(
     let search = unsafe { &mut *search };
     // See Note [Panics]
     match no_panic("searching", Err("internal error".to_owned()), || search_next(search)) {
-        Ok(Some(n)) => unsafe {
-            *out = search.output.as_ptr();
-            *out_len = search.output.len();
+        Ok(Next::File { json, len, matches: n }) => unsafe {
+            *out = json;
+            *out_len = len;
             *matches = n;
             SEARCH_FILE
         },
-        Ok(None) if search_is_done(search) => SEARCH_DONE,
-        Ok(None) => SEARCH_PENDING,
+        Ok(Next::Pending) => SEARCH_PENDING,
+        Ok(Next::Done) => SEARCH_DONE,
         Err(e) => unsafe {
-            search.output = e.into_bytes();
-            search.package_ix = search.snapshot.packages.len();
-            *out = search.output.as_ptr();
-            *out_len = search.output.len();
+            search.state = State::Done;
+            search.error = e.into_bytes();
+            *out = search.error.as_ptr();
+            *out_len = search.error.len();
             SEARCH_ERROR
         },
     }
@@ -430,7 +632,7 @@ mod tests {
     use super::*;
 
     fn render(pattern: &str, line: &str) -> String {
-        let matcher = new_search(Arc::default(), pattern).matcher.unwrap();
+        let matcher = build_matcher(pattern).unwrap();
         let mut sink = FileSink { matcher: &matcher, lines: Vec::new(), matched_lines: 0, matches: 0 };
         sink.push_line(Some(1), line.as_bytes(), true).unwrap();
         String::from_utf8(sink.lines).unwrap()
@@ -471,20 +673,37 @@ mod tests {
             let corpus = hs_corpus_new();
             let failures = hs_corpus_update(corpus, dir_str.as_ptr().cast(), dir_str.len(), ids.as_ptr().cast(), ids.len());
             assert_eq!(failures, 1); // missing-1
-            let search = hs_search_new(corpus, pattern.as_ptr().cast(), pattern.len());
-            let (mut out, mut out_len, mut matches) = (std::ptr::null(), 0, 0);
-            macro_rules! next {
-                () => { hs_search_next(search, &mut out, &mut out_len, &mut matches) };
+            let cached = || lock(&(*corpus).cache).entries.len();
+            // The first search populates the cache, the second one replays it.
+            for expected_cached in [0, 1] {
+                assert_eq!(cached(), expected_cached);
+                let search = hs_search_new(corpus, pattern.as_ptr().cast(), pattern.len());
+                let (mut out, mut out_len, mut matches) = (std::ptr::null(), 0, 0);
+                macro_rules! next {
+                    () => { hs_search_next(search, &mut out, &mut out_len, &mut matches) };
+                }
+                assert_eq!(next!(), SEARCH_FILE);
+                assert_eq!(matches, 3); // same as rg, which counts empty matches
+                let json = std::str::from_utf8(std::slice::from_raw_parts(out, out_len)).unwrap();
+                assert_eq!(
+                    json,
+                    r#"{"type":"file","package":"p-1","path":"src/A.hs","lines":[{"number":1,"parts":[{"context":"a"},{"match":"—"},{"context":"b\n"}]}]}"#
+                );
+                assert_eq!(next!(), SEARCH_DONE);
+                hs_search_free(search);
             }
-            assert_eq!(next!(), SEARCH_FILE);
-            assert_eq!(matches, 3); // same as rg, which counts empty matches
-            let json = std::str::from_utf8(std::slice::from_raw_parts(out, out_len)).unwrap();
-            assert_eq!(
-                json,
-                r#"{"type":"file","package":"p-1","path":"src/A.hs","lines":[{"number":1,"parts":[{"context":"a"},{"match":"—"},{"context":"b\n"}]}]}"#
-            );
-            assert_eq!(next!(), SEARCH_DONE);
+            assert_eq!(cached(), 1);
+            // Errors are reported once, and not cached.
+            let bad = "(";
+            let search = hs_search_new(corpus, bad.as_ptr().cast(), bad.len());
+            let (mut out, mut out_len, mut matches) = (std::ptr::null(), 0, 0);
+            assert_eq!(hs_search_next(search, &mut out, &mut out_len, &mut matches), SEARCH_ERROR);
+            assert_eq!(hs_search_next(search, &mut out, &mut out_len, &mut matches), SEARCH_DONE);
             hs_search_free(search);
+            assert_eq!(cached(), 1);
+            // An update clears the cache.
+            hs_corpus_update(corpus, dir_str.as_ptr().cast(), dir_str.len(), ids.as_ptr().cast(), ids.len());
+            assert_eq!(cached(), 0);
         }
         fs::remove_dir_all(dir).unwrap();
     }
