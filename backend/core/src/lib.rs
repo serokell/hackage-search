@@ -72,22 +72,29 @@ impl Corpus {
 }
 
 // Mimic `rg --sort path` without `--hidden`: entries are visited in the order
-// of their file names, and hidden files and directories are skipped.
+// of their file names, and hidden files and directories are skipped. Returns
+// the entries with their names.
+fn visible_entries(dir: &Path) -> io::Result<Vec<(String, fs::DirEntry)>> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else { continue }; // non-UTF-8 path
+        if !name.starts_with('.') {
+            entries.push((name, entry));
+        }
+    }
+    entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+    Ok(entries)
+}
+
 fn collect_files(
     dir: &Path,
     rel: &str,
     files: &mut Vec<File>,
     data: &mut Vec<u8>,
 ) -> io::Result<()> {
-    let mut entries = fs::read_dir(dir)?.collect::<io::Result<Vec<_>>>()?;
-    entries.sort_by_key(|e| e.file_name());
-    for entry in entries {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue }; // non-UTF-8 path
-        if name.starts_with('.') {
-            continue;
-        }
-        let rel_path = if rel.is_empty() { name.to_owned() } else { format!("{rel}/{name}") };
+    for (name, entry) in visible_entries(dir)? {
+        let rel_path = if rel.is_empty() { name } else { format!("{rel}/{name}") };
         let file_type = entry.file_type()?;
         if file_type.is_dir() {
             collect_files(&entry.path(), &rel_path, files, data)?;
@@ -102,6 +109,28 @@ fn collect_files(
         }
     }
     Ok(())
+}
+
+/// The number of bytes `collect_files` would read, without reading the files.
+/// It's an overestimate, as binary files are only detected by reading them.
+fn files_size(dir: &Path) -> io::Result<u64> {
+    let mut size = 0;
+    for (_, entry) in visible_entries(dir)? {
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            size += files_size(&entry.path())?;
+        } else if file_type.is_file() {
+            size += entry.metadata()?.len();
+        }
+    }
+    Ok(size)
+}
+
+/// An estimate of the memory needed for a corpus with the given packages,
+/// including the result cache. Packages that can't be read count as empty.
+fn memory_needed(packages_dir: &Path, ids: &[&str]) -> u64 {
+    let corpus: u64 = ids.par_iter().map(|id| files_size(&packages_dir.join(id)).unwrap_or(0)).sum();
+    corpus + CACHE_CAPACITY as u64
 }
 
 fn load_package(packages_dir: &Path, id: &str) -> io::Result<Package> {
@@ -571,6 +600,22 @@ pub unsafe extern "C" fn hs_corpus_update(
     let ids: Vec<&str> = ids.lines().filter(|s| !s.is_empty()).collect();
     // On a panic, the corpus keeps its previous snapshot.
     no_panic("updating the corpus", ids.len(), || update(corpus, Path::new(&*packages_dir), &ids))
+}
+
+/// `ids` is a newline-separated list of package ids.
+/// Returns an estimate of the memory needed for the corpus, in bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hs_corpus_memory_needed(
+    packages_dir: *const c_char,
+    packages_dir_len: usize,
+    ids: *const c_char,
+    ids_len: usize,
+) -> u64 {
+    let packages_dir = unsafe { str_arg(packages_dir, packages_dir_len) };
+    let ids = unsafe { str_arg(ids, ids_len) };
+    let ids: Vec<&str> = ids.lines().filter(|s| !s.is_empty()).collect();
+    // On a panic, don't stand in the way of starting the server.
+    no_panic("estimating memory", 0, || memory_needed(Path::new(&*packages_dir), &ids))
 }
 
 #[unsafe(no_mangle)]
