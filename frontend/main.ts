@@ -493,13 +493,17 @@ function group_search_out(q: string, response: string): SearchDownload {
 function instantiate_pkg_template(pkg_name: string): HTMLDetailsElement {
   const pkg = <HTMLDetailsElement>clone_template("package-template");
   pkg.querySelector("summary")!.textContent = pkg_name;
-  pkg.addEventListener("toggle", event => {
-    if (pkg.open) {
-      pkg.scrollIntoView({behavior: "smooth", block: "start"});
-    }
-    else {
-      pkg.scrollIntoView({behavior: "auto", block: "center"});
-    }
+  // Only when the user toggles the package (a click, or Enter/Space on the
+  // summary), not on Expand All. The toggle event comes after the click.
+  pkg.querySelector("summary")!.addEventListener("click", () => {
+    pkg.addEventListener("toggle", () => {
+      if (pkg.open) {
+        pkg.scrollIntoView({behavior: "smooth", block: "start"});
+      }
+      else {
+        pkg.scrollIntoView({behavior: "auto", block: "center"});
+      }
+    }, { once: true });
   })
   return pkg;
 }
