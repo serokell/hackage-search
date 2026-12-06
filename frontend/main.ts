@@ -591,6 +591,10 @@ function instantiate_results_template(): Results {
 
 function instantiate_download_template(q: string, chunks: Uint8Array<ArrayBuffer>[]): Element {
   const download = clone_template("download-template");
+  // The size of the response, which the download is a little smaller than:
+  // the same data, without the fields repeated on every line.
+  const size = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
+  download.querySelector(".results-download-size")!.textContent = "(" + format_size(size) + ")";
   download.querySelector("button")!.addEventListener("click", async () => {
     // Parsed again on demand rather than kept around after rendering.
     const response = await new Blob(chunks).text();
@@ -604,6 +608,13 @@ function instantiate_download_template(q: string, chunks: Uint8Array<ArrayBuffer
     setTimeout(() => URL.revokeObjectURL(url), 0);
   });
   return download;
+}
+
+// In decimal units, like the limits of the backend, e.g. "340 kB", "12.3 MB".
+function format_size(bytes: number): string {
+  return bytes < 1e6
+    ? Math.max(1, Math.round(bytes / 1e3)) + " kB"
+    : (bytes / 1e6).toFixed(1) + " MB";
 }
 
 // The backend sends the files of a package together, followed by the
