@@ -4,7 +4,6 @@ $light-background-color: #eee;
 $separator-color: #ccc;
 $mobile-breakpoint: 600px;
 $code-font-size: 0.875rem;
-$footer-fade-height: 1em;
 
 @font-face {
   font-family: 'Kenyan Coffee';
@@ -40,8 +39,20 @@ h1 {
   font-size: 3em;
 }
 
+// At least as high as the screen, with the results filling whatever room
+// is left, so that the results footer is at the bottom even with few results.
+// The default margin becomes padding so that it does not add to the height,
+// except at the bottom, where the footer meets the edge of the screen as it
+// does while stuck.
 body {
   font-family: 'srk-condensed', sans-serif;
+  margin: 0;
+  padding: 8px 8px 0;
+  box-sizing: border-box;
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
 }
 
 header {
@@ -84,9 +95,20 @@ header {
 }
 
 main {
+  flex-grow: 1;
   display: flex;
   flex-direction: column;
   align-items: center;
+}
+
+.results {
+  flex-grow: 1;
+  display: flex;
+  flex-direction: column;
+}
+
+.results-items {
+  flex-grow: 1;
 }
 
 .search {
@@ -125,25 +147,15 @@ main {
   bottom: 0px;
   // See `.search` for why the z-index is needed.
   z-index: 1;
-  background: white;
+  background: $light-background-color;
+  // Extends the background to the full width of the viewport. Unlike a wider
+  // box, the shadow neither affects the layout nor makes the page scrollable.
+  box-shadow: 0 0 0 100vmax $light-background-color;
+  clip-path: inset(0 -100vmax);
   text-align: center;
   color: $neutral-color;
   padding: 1em;
-  // Room for the fade below, so that it covers no results once the end
-  // of them is in view.
-  margin-top: $footer-fade-height;
-}
-
-// Fades out the results scrolling underneath, just above the footer.
-.results-footer::before {
-  content: "";
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 100%;
-  height: $footer-fade-height;
-  background: linear-gradient(rgba(255, 255, 255, 0), white);
-  pointer-events: none;
+  margin-top: 1em;
 }
 
 .results-download {
