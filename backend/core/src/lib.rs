@@ -274,6 +274,7 @@ const SEARCH_DONE: c_int = 0;
 const SEARCH_FILE: c_int = 1;
 const SEARCH_PENDING: c_int = 2;
 const SEARCH_ERROR: c_int = 3;
+const SEARCH_PACKAGE: c_int = 4;
 
 /// A matching file.
 struct FileResult {
@@ -295,6 +296,10 @@ struct Running {
     searcher: Searcher,
     plan: Plan,
     current: Option<FileResult>, // the last returned result
+    // The package of the results returned so far, and their matches in it,
+    // until its summary is returned. See Note [Package summaries]
+    package: Option<(u32, u64)>,
+    summary: Vec<u8>, // the last returned package summary
     // Files returned so far and the size of their output, while it's small
     // enough to be cached. See Note [Result cache]
     recording: Option<(Vec<FileRef>, usize)>,
@@ -343,6 +348,8 @@ fn new_search(corpus: &'static Corpus, pattern: &str) -> Search {
             matcher,
             searcher: build_searcher(),
             current: None,
+            package: None,
+            summary: Vec::new(),
             recording: if cached.is_some() { None } else { Some((Vec::new(), 0)) },
             plan: match cached {
                 Some(files) => Plan::Listed { files, ix: 0 },
@@ -487,18 +494,34 @@ impl Running {
         }
     }
 
-    /// Search files until one matches, the budget is exhausted (Ok(None)), or
-    /// there are no more files (also Ok(None)). See Note [Search budget]
-    fn scan(&mut self, snapshot: &Snapshot) -> Result<Option<FileResult>, String> {
+    /// Whether the files of the given package have all been searched.
+    fn is_past_package(&self, snapshot: &Snapshot, package: u32) -> bool {
+        match &self.plan {
+            Plan::All { package_ix, file_ix } => {
+                *package_ix != package as usize || *file_ix >= snapshot.packages[*package_ix].files.len()
+            }
+            Plan::Listed { files, ix } => files.get(*ix).is_none_or(|f| f.package != package),
+        }
+    }
+
+    /// Search files until one matches, the package of the results so far is
+    /// done, the budget is exhausted, or there are no more files.
+    /// See Note [Search budget] and Note [Package summaries]
+    fn scan(&mut self, snapshot: &Snapshot) -> Result<Scan, String> {
         let mut scanned = 0;
         while scanned < SEARCH_BUDGET {
+            if let Some((package, _)) = self.package
+                && self.is_past_package(snapshot, package)
+            {
+                return Ok(Scan::PackageDone);
+            }
             let Some((file_ref, size)) = self.next_file(snapshot) else { break };
             scanned += size;
             if let Some(result) = search_file(&mut self.searcher, &self.matcher, snapshot, file_ref)? {
-                return Ok(Some(result));
+                return Ok(Scan::File(result));
             }
         }
-        Ok(None)
+        Ok(Scan::Stopped)
     }
 
     fn is_exhausted(&self, snapshot: &Snapshot) -> bool {
@@ -506,6 +529,18 @@ impl Running {
             Plan::All { package_ix, .. } => *package_ix >= snapshot.packages.len(),
             Plan::Listed { files, ix } => *ix >= files.len(),
         }
+    }
+
+    /// The summary of the package of the results returned so far.
+    fn finish_package(&mut self, snapshot: &Snapshot) -> Next {
+        let (package_ix, matches) = self.package.take().unwrap();
+        self.summary.clear();
+        self.summary.extend_from_slice(b"{\"type\":\"package\",\"package\":");
+        serde_json::to_writer(&mut self.summary, &*snapshot.packages[package_ix as usize].id).unwrap();
+        self.summary.extend_from_slice(b",\"matches\":");
+        serde_json::to_writer(&mut self.summary, &matches).unwrap();
+        self.summary.extend_from_slice(b"}");
+        Next::Package { json: self.summary.as_ptr(), len: self.summary.len() }
     }
 
     fn record(&mut self, result: &FileResult) {
@@ -520,8 +555,15 @@ impl Running {
     }
 }
 
+enum Scan {
+    File(FileResult),
+    PackageDone,
+    Stopped, // the budget is exhausted, or there are no more files
+}
+
 enum Next {
     File { json: *const u8, len: usize, matches: u64 },
+    Package { json: *const u8, len: usize },
     Pending,
     Done,
 }
@@ -532,20 +574,43 @@ fn search_next(search: &mut Search) -> Result<Next, String> {
         State::Failed(e) => return Err(std::mem::take(e)),
         State::Done => return Ok(Next::Done),
     };
-    let Some(result) = running.scan(&search.snapshot)? else {
-        if !running.is_exhausted(&search.snapshot) {
-            return Ok(Next::Pending);
+    let result = match running.scan(&search.snapshot)? {
+        Scan::File(result) => result,
+        Scan::PackageDone => return Ok(running.finish_package(&search.snapshot)),
+        Scan::Stopped => {
+            if !running.is_exhausted(&search.snapshot) {
+                return Ok(Next::Pending);
+            }
+            if let Some((files, _)) = running.recording.take() {
+                lock(&search.corpus.cache).insert(search.snapshot.generation, &search.pattern, files.into());
+            }
+            search.state = State::Done;
+            return Ok(Next::Done);
         }
-        if let Some((files, _)) = running.recording.take() {
-            lock(&search.corpus.cache).insert(search.snapshot.generation, &search.pattern, files.into());
-        }
-        search.state = State::Done;
-        return Ok(Next::Done);
     };
+    // scan stops at the end of a package with results, so this result is
+    // from the same package or starts a new one.
+    let matches = running.package.map_or(0, |(_, matches)| matches);
+    running.package = Some((result.file.package, matches + result.matches));
     running.record(&result);
     let result = running.current.insert(result);
     Ok(Next::File { json: result.json.as_ptr(), len: result.json.len(), matches: result.matches })
 }
+
+/* Note [Package summaries]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A search goes through the corpus one package at a time (see next_file), and a
+replayed cache entry lists files in the order they were found, so the results
+of a package come in a row. After the last of them, the search returns a
+summary of the package with its total number of matches, so the client knows
+it's complete without waiting for the whole search to finish.
+
+Whether a result is the last one of its package is only known once the rest of
+the package has been searched. So once a package has results, scan checks
+before each file whether it has gone past that package, and if so, stops for
+the summary to be returned. A search that ends with an error or is abandoned
+doesn't summarise its last package.
+*/
 
 ///////////////////////////////// C ABI ////////////////////////////////////////
 
@@ -653,6 +718,8 @@ pub unsafe extern "C" fn hs_search_free(search: *mut Search) {
 /// Advance the search. Returns one of:
 ///   SEARCH_FILE: a matching file was found; `out`/`out_len` point to its
 ///     JSON encoding, `matches` is set.
+///   SEARCH_PACKAGE: all results of a package have been returned; `out`/`out_len`
+///     point to the JSON encoding of its summary. See Note [Package summaries]
 ///   SEARCH_PENDING: the budget was exhausted; call again.
 ///   SEARCH_DONE: no more results.
 ///   SEARCH_ERROR: `out`/`out_len` point to the error message.
@@ -672,6 +739,11 @@ pub unsafe extern "C" fn hs_search_next(
             *out_len = len;
             *matches = n;
             SEARCH_FILE
+        },
+        Ok(Next::Package { json, len }) => unsafe {
+            *out = json;
+            *out_len = len;
+            SEARCH_PACKAGE
         },
         Ok(Next::Pending) => SEARCH_PENDING,
         Ok(Next::Done) => SEARCH_DONE,
@@ -724,8 +796,11 @@ mod tests {
         fs::write(dir.join("p-1/src/A.hs"), "a—b\n").unwrap();
         fs::write(dir.join("p-1/.hidden"), "a—b\n").unwrap();
         fs::write(dir.join("p-1/binary"), "a—b\0\n").unwrap();
+        fs::create_dir_all(dir.join("q-1")).unwrap();
+        fs::write(dir.join("q-1/B.hs"), "—\n").unwrap();
+        fs::write(dir.join("q-1/C.hs"), "—\n").unwrap();
         let dir_str = dir.to_str().unwrap();
-        let ids = "p-1\nmissing-1\n";
+        let ids = "p-1\nmissing-1\nq-1\n";
         let pattern = "—|x?";
         unsafe {
             let corpus = hs_corpus_new();
@@ -740,13 +815,25 @@ mod tests {
                 macro_rules! next {
                     () => { hs_search_next(search, &mut out, &mut out_len, &mut matches) };
                 }
+                macro_rules! json {
+                    () => { std::str::from_utf8(std::slice::from_raw_parts(out, out_len)).unwrap() };
+                }
                 assert_eq!(next!(), SEARCH_FILE);
                 assert_eq!(matches, 3); // same as rg, which counts empty matches
-                let json = std::str::from_utf8(std::slice::from_raw_parts(out, out_len)).unwrap();
                 assert_eq!(
-                    json,
+                    json!(),
                     r#"{"type":"file","package":"p-1","path":"src/A.hs","lines":[{"number":1,"parts":[{"context":"a"},{"match":"—"},{"context":"b\n"}]}]}"#
                 );
+                // Searched the rest of p-1.
+                assert_eq!(next!(), SEARCH_PACKAGE);
+                assert_eq!(json!(), r#"{"type":"package","package":"p-1","matches":3}"#);
+                assert_eq!(next!(), SEARCH_FILE);
+                assert!(json!().contains(r#""path":"B.hs""#));
+                assert_eq!(next!(), SEARCH_FILE);
+                assert!(json!().contains(r#""path":"C.hs""#));
+                // Ran out of files.
+                assert_eq!(next!(), SEARCH_PACKAGE);
+                assert_eq!(json!(), r#"{"type":"package","package":"q-1","matches":2}"#);
                 assert_eq!(next!(), SEARCH_DONE);
                 hs_search_free(search);
             }

@@ -10,6 +10,11 @@ type SearchOut =
       lines: SearchOutLine[]
     }
   | {
+      type: "package"
+      package: string
+      matches: number
+    }
+  | {
       type: "summary"
       matches: number
     }
@@ -30,18 +35,41 @@ type SearchOutLinePart =
     match?: string
   }
 
-interface PkgResultMap { [index: string]: Element }
+type PkgResult =
+  {
+    element: HTMLDetailsElement
+    status: Element
+    pending: number // file results that are parsed but not yet rendered
+    summary: string | null // set once the backend has sent all of its file results
+  }
+
+interface PkgResultMap { [index: string]: PkgResult }
 
 type Results =
   {
     element: Element
     items: Element
     status: Element
+    backend_done: boolean // the response has been read to the end
   }
 
 type PkgCount =
   {
     n: number
+  }
+
+type RenderJob =
+  {
+    pkg: PkgResult // the package whose contents the job renders
+    run: () => void
+  }
+
+type RenderQueue =
+  {
+    jobs: (RenderJob | null)[]
+    head: number
+    closed: boolean
+    wake: (() => void) | null
   }
 
 window.onload = function () {
@@ -122,15 +150,25 @@ async function fetch_and_process(resource: string, result_map: PkgResultMap, res
   const response = await fetch(resource, { signal: controller.signal });
   check_response_status(response);
   const pkg_count = { n: 0 }
-  for await (const line of read_lines(response.body!)) {
-    if (!document.body.contains(results.element)) {
-      console.log("Canceling query:", resource);
-      controller.abort();
-      break;
+  const is_live = () => document.body.contains(results.element);
+  const render_queue: RenderQueue = { jobs: [], head: 0, closed: false, wake: null };
+  const renderer = run_render_queue(render_queue, is_live);
+  try {
+    for await (const line of read_lines(response.body!)) {
+      if (!is_live()) {
+        console.log("Canceling query:", resource);
+        controller.abort();
+        break;
+      }
+      const j = <SearchOut>JSON.parse(line);
+      process_search_out(j, pkg_count, result_map, results, render_queue);
     }
-    const j = <SearchOut>JSON.parse(line);
-    await process_search_out(j, pkg_count, result_map, results);
   }
+  finally {
+    finish_backend(result_map, results);
+    close_render_queue(render_queue);
+  }
+  await renderer;
 }
 
 function check_response_status(response: Response): void {
@@ -141,37 +179,43 @@ function check_response_status(response: Response): void {
 
 async function* read_lines(stream: ReadableStream<Uint8Array>): AsyncIterable<string> {
   const reader = stream.getReader();
-  let buf: Uint8Array = new Uint8Array();
+  // Holds the incomplete last line of the stream so far. Each chunk is
+  // decoded once; `stream: true` keeps multi-byte characters that straddle
+  // chunk boundaries intact.
+  let tail = "";
   while (true) {
-    let chunk = await reader.read();
+    const chunk = await reader.read();
     if (chunk.done) break;
-    buf = append_Uint8Array(buf, chunk.value);
+    const text = tail + utf8_decoder.decode(chunk.value, { stream: true });
+    let start = 0;
     while (true) {
-      const pivot = buf.indexOf(10);
+      const pivot = text.indexOf("\n", start);
       if (pivot === -1) break;
-      const line = buf.slice(0, pivot);
-      yield utf8_decoder.decode(line);
-      buf = buf.slice(pivot+1);
+      yield text.substring(start, pivot);
+      start = pivot + 1;
     }
+    tail = text.substring(start);
   }
-  if (buf.length != 0) yield utf8_decoder.decode(buf);
+  tail += utf8_decoder.decode();
+  if (tail.length !== 0) yield tail;
 }
 
-function append_Uint8Array(a: Uint8Array, b: Uint8Array): Uint8Array {
-  if (a.length === 0) return b;
-  if (b.length === 0) return a;
-  const iterable: Iterable<number> =
-    function* () {
-      yield* a;
-      yield* b;
-    }();
-  return new Uint8Array(iterable);
-}
-
-function init_pkg(pkg_count: PkgCount, result_map: PkgResultMap, pkg_name: string, results: Results) {
+function init_pkg(pkg_count: PkgCount, result_map: PkgResultMap, pkg_name: string, results: Results, render_queue: RenderQueue) {
   if (!result_map.hasOwnProperty(pkg_name)) {
     const pkg = instantiate_pkg_template(pkg_name);
-    result_map[pkg_name] = pkg;
+    const pkg_result: PkgResult =
+      {
+        element: pkg,
+        status: pkg.querySelector(".package-status")!,
+        pending: 0,
+        summary: null
+      };
+    result_map[pkg_name] = pkg_result;
+    // A click on the summary (or Enter/Space on it) means the user expanded
+    // the package themselves, unlike Expand All, which sets `open` directly.
+    pkg.querySelector("summary")!.addEventListener("click", () => {
+      if (!pkg.open) prioritise_render_jobs(render_queue, pkg_result);
+    });
     results.items.append(pkg);
     if (pkg_count.n === 0) {
       pkg.open = true;
@@ -181,18 +225,20 @@ function init_pkg(pkg_count: PkgCount, result_map: PkgResultMap, pkg_name: strin
   }
 }
 
-function process_search_out(j: SearchOut, pkg_count: PkgCount, result_map: PkgResultMap, results: Results): Promise<void> {
+function process_search_out(j: SearchOut, pkg_count: PkgCount, result_map: PkgResultMap, results: Results, render_queue: RenderQueue) {
   if (j.type === "file") {
-    init_pkg(pkg_count, result_map, j.package, results);
-    const result = instantiate_result_template(j.path);
-    const result_code = result.querySelector(".result-code")!;
-    const filepath = j.package + '/' + j.path;
-    let last_line_number = null;
-    for (const result_line of j.lines) {
-      append_line_of_code(filepath, result_line, result_code, last_line_number);
-      last_line_number = result_line.number;
-    }
-    result_map[j.package].append(result);
+    // Package labels are cheap, so show them right away; the file contents
+    // are rendered later. See Note [Render queue]
+    init_pkg(pkg_count, result_map, j.package, results, render_queue);
+    const pkg = result_map[j.package];
+    pkg.pending++;
+    update_pkg_status(pkg, results);
+    push_render_job(render_queue, { pkg: pkg, run: () => render_file(pkg, j.package, j.path, j.lines, results) });
+  }
+  if (j.type === "package") {
+    const pkg = result_map[j.package];
+    pkg.summary = pluralise(j.matches, "match", "matches") + " in " + j.package;
+    update_pkg_status(pkg, results);
   }
   if (j.type === "error") {
     const err = instantiate_error_template(j.message);
@@ -200,12 +246,82 @@ function process_search_out(j: SearchOut, pkg_count: PkgCount, result_map: PkgRe
     results.status.textContent = "Search failed";
   }
   if (j.type === "summary") {
+    // Shown as soon as the backend is done, even if file contents are still
+    // being rendered: all package labels are already there.
     results.status.textContent =
       "Search completed ("
         + summary_message(j.matches, pkg_count.n)
         + ")";
   }
-  return new Promise(r => setTimeout(r, 10)); // See Note [setTimeout in process_search_out]
+}
+
+function finish_backend(result_map: PkgResultMap, results: Results) {
+  results.backend_done = true;
+  for (const pkg_name in result_map) {
+    update_pkg_status(result_map[pkg_name], results);
+  }
+}
+
+function update_pkg_status(pkg: PkgResult, results: Results) {
+  pkg.status.textContent =
+    pkg.pending > 0 ? "Processing..." :     // more of it in the render queue
+    pkg.summary !== null ? pkg.summary :
+    !results.backend_done ? "Loading..." :  // the backend may send more of it
+    "Interrupted";  // the search ended before the backend summarised this package
+}
+
+function render_file(pkg: PkgResult, pkg_name: string, path: string, lines: SearchOutLine[], results: Results) {
+  const result = instantiate_result_template(path);
+  const result_code = result.querySelector(".result-code")!;
+  const filepath = pkg_name + '/' + path;
+  let last_line_number = null;
+  for (const result_line of lines) {
+    append_line_of_code(filepath, result_line, result_code, last_line_number);
+    last_line_number = result_line.number;
+  }
+  pkg.status.before(result);
+  pkg.pending--;
+  update_pkg_status(pkg, results);
+}
+
+function push_render_job(queue: RenderQueue, job: RenderJob) {
+  queue.jobs.push(job);
+  wake_render_queue(queue);
+}
+
+// Move the jobs of the package to the front of the queue, keeping the order
+// of its files.
+function prioritise_render_jobs(queue: RenderQueue, pkg: PkgResult) {
+  if (pkg.pending === 0) return;
+  const rest = <RenderJob[]>queue.jobs.slice(queue.head);
+  queue.jobs = rest.filter(job => job.pkg === pkg).concat(rest.filter(job => job.pkg !== pkg));
+  queue.head = 0;
+}
+
+function close_render_queue(queue: RenderQueue) {
+  queue.closed = true;
+  wake_render_queue(queue);
+}
+
+function wake_render_queue(queue: RenderQueue) {
+  const wake = queue.wake;
+  queue.wake = null;
+  if (wake !== null) wake();
+}
+
+async function run_render_queue(queue: RenderQueue, is_live: () => boolean) {
+  while (is_live()) {
+    if (queue.head === queue.jobs.length) {
+      if (queue.closed) return;
+      await new Promise<void>(r => queue.wake = r);
+      continue;
+    }
+    const job = queue.jobs[queue.head]!;
+    queue.jobs[queue.head] = null; // let the parsed result be collected
+    queue.head++;
+    job.run();
+    await new Promise(r => setTimeout(r, 10));
+  }
 }
 
 type ProcessedLine = { element: Element, is_match: boolean }
@@ -244,15 +360,20 @@ function pluralise(n: number, singular: string, plural: string): string {
   return n.toString() + ' ' + (n === 1 ? singular : plural);
 }
 
-/* Note [setTimeout in process_search_out]
-------------------------------------------
+/* Note [Render queue]
+---------------------
 
 In JavaScript, data processing and UI rendering happens in the same thread
 (without WebWorkers). So if the server responds with lots of data, we must
 take breaks from processing to let the browser handle UI events and render the
 page.
 
-A timeout for 10ms after every search result seems to yield best UX.
+Building the DOM for file contents is the expensive part, so it goes through a
+render queue: run_render_queue takes a 10ms break after every job, which seems
+to yield best UX. Reading and parsing the response is not throttled, and
+package labels are added as soon as their first result is parsed, so the list
+of packages fills in at the speed of the backend while the contents catch up.
+When the user expands a package, its contents move to the front of the queue.
 
 */
 
@@ -284,7 +405,8 @@ function instantiate_results_template(): Results {
     {
       element: results_element,
       items: results_element.querySelector(".results-items")!,
-      status: results_element.querySelector(".results-status")!
+      status: results_element.querySelector(".results-status")!,
+      backend_done: false
     };
   results.element.id = "results";
   return results;

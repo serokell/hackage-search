@@ -125,6 +125,16 @@ main {
   padding: 1em;
 }
 
+.package-status {
+  text-align: center;
+  color: $neutral-color;
+  background: $light-background-color;
+  // Same spacing as above the file name in `.result`, which also keeps it
+  // away from the scrollbar of the result above.
+  margin-top: 1em;
+  padding: 0.5em;
+}
+
 details > summary { list-style-type: none; }
 details > summary::marker { display: none; }
 details > summary::-webkit-details-marker { display: none; }
@@ -339,6 +349,10 @@ hr {
 
   .result {
     padding: 0.5em;
+  }
+
+  .package-status {
+    margin-top: 0.5em;
   }
 
   .line {
