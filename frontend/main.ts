@@ -40,7 +40,9 @@ type PkgResult =
     element: HTMLDetailsElement
     status: Element
     pending: number // file results that are parsed but not yet rendered
+    jobs: JobList // render jobs of its files not yet taken as priority jobs
     summary: string | null // set once the backend has sent all of its file results
+    visible: boolean // expanded and in view, so its jobs are priority jobs
   }
 
 interface PkgResultMap { [index: string]: PkgResult }
@@ -84,16 +86,23 @@ type PkgCount =
 
 type RenderJob =
   {
-    pkg: PkgResult // the package whose contents the job renders
-    run: () => void
+    run: (() => void) | null // null once done, so running it again is a no-op
+  }
+
+type JobList =
+  {
+    jobs: (RenderJob | null)[]
+    head: number
   }
 
 type RenderQueue =
   {
-    jobs: (RenderJob | null)[]
-    head: number
+    priority: PkgResult[] // packages that came into view expanded, latest last
+    normal: JobList // all jobs, in the order the results arrived
     closed: boolean
     wake: (() => void) | null
+    visibility: IntersectionObserver // of the package statuses, see watch_pkg
+    watched: Map<Element, PkgResult> // by status
   }
 
 window.onload = function () {
@@ -175,7 +184,22 @@ async function fetch_and_process(q: string, resource: string, result_map: PkgRes
   check_response_status(response);
   const pkg_count = { n: 0 }
   const is_live = () => document.body.contains(results.element);
-  const render_queue: RenderQueue = { jobs: [], head: 0, closed: false, wake: null };
+  const watched = new Map<Element, PkgResult>();
+  const render_queue: RenderQueue =
+    {
+      priority: [],
+      normal: { jobs: [], head: 0 },
+      closed: false,
+      wake: null,
+      visibility: new IntersectionObserver(entries => {
+        for (const entry of entries) {
+          const pkg = watched.get(entry.target)!;
+          pkg.visible = entry.isIntersecting;
+          if (pkg.visible && pkg.pending > 0) prioritise_render_jobs(render_queue, pkg);
+        }
+      }),
+      watched: watched
+    };
   const renderer = run_render_queue(render_queue, is_live);
   // The response as received, kept for the download button. Raw UTF-8 takes
   // less memory than the decoded lines or the parsed results.
@@ -241,14 +265,12 @@ function init_pkg(pkg_count: PkgCount, result_map: PkgResultMap, pkg_name: strin
         element: pkg,
         status: pkg.querySelector(".package-status")!,
         pending: 0,
-        summary: null
+        jobs: { jobs: [], head: 0 },
+        summary: null,
+        visible: false
       };
     result_map[pkg_name] = pkg_result;
-    // A click on the summary (or Enter/Space on it) means the user expanded
-    // the package themselves, unlike Expand All, which sets `open` directly.
-    pkg.querySelector("summary")!.addEventListener("click", () => {
-      if (!pkg.open) prioritise_render_jobs(render_queue, pkg_result);
-    });
+    watch_pkg(render_queue, pkg_result);
     results.items.append(pkg);
     if (pkg_count.n === 0) {
       pkg.open = true;
@@ -266,7 +288,10 @@ function process_search_out(j: SearchOut, pkg_count: PkgCount, result_map: PkgRe
     const pkg = result_map[j.package];
     pkg.pending++;
     update_pkg_status(pkg, results);
-    push_render_job(render_queue, { pkg: pkg, run: () => render_file(pkg, j.package, j.path, j.lines, results) });
+    const job = { run: () => render_file(pkg, j.package, j.path, j.lines, results) };
+    pkg.jobs.jobs.push(job);
+    push_render_job(render_queue, job);
+    if (pkg.visible) prioritise_render_jobs(render_queue, pkg);
   }
   if (j.type === "package") {
     const pkg = result_map[j.package];
@@ -319,17 +344,55 @@ function render_file(pkg: PkgResult, pkg_name: string, path: string, lines: Sear
 }
 
 function push_render_job(queue: RenderQueue, job: RenderJob) {
-  queue.jobs.push(job);
+  queue.normal.jobs.push(job);
   wake_render_queue(queue);
 }
 
-// Move the jobs of the package to the front of the queue, keeping the order
-// of its files.
+// Makes the jobs of the package priority jobs while it is expanded and in
+// view, whether the user expanded it, scrolled to it, or used Expand All.
+// Its status is only shown while it is expanded, and sticks to the bottom
+// of the screen while any of it is in view, so it is what is watched.
+function watch_pkg(queue: RenderQueue, pkg: PkgResult) {
+  queue.watched.set(pkg.status, pkg);
+  queue.visibility.observe(pkg.status);
+}
+
+// Enough for the packages that fit on the screen at once.
+const MAX_PRIORITY_PKGS = 16;
+
+// Makes the jobs of the package priority jobs, ahead of those of packages
+// that came into view before it. Their order within the package is kept.
+// They stay in the normal list too, where they are no-ops by the time it gets
+// to them, so the package that came into view the longest ago can be dropped
+// to keep the list short.
 function prioritise_render_jobs(queue: RenderQueue, pkg: PkgResult) {
-  if (pkg.pending === 0) return;
-  const rest = <RenderJob[]>queue.jobs.slice(queue.head);
-  queue.jobs = rest.filter(job => job.pkg === pkg).concat(rest.filter(job => job.pkg !== pkg));
-  queue.head = 0;
+  const i = queue.priority.indexOf(pkg);
+  if (i !== -1) queue.priority.splice(i, 1);
+  queue.priority.push(pkg);
+  if (queue.priority.length > MAX_PRIORITY_PKGS) queue.priority.shift();
+}
+
+// The next job of the package that came into view last and has any left.
+function take_priority_job(queue: RenderQueue): RenderJob | null {
+  while (queue.priority.length > 0) {
+    const job = take_render_job(queue.priority[queue.priority.length - 1].jobs);
+    if (job !== null) return job;
+    queue.priority.pop();
+  }
+  return null;
+}
+
+// The next job of the list that is not done yet, if any.
+function take_render_job(list: JobList): RenderJob | null {
+  while (list.head < list.jobs.length) {
+    const job = list.jobs[list.head]!;
+    list.jobs[list.head] = null;
+    list.head++;
+    if (job.run !== null) return job;
+  }
+  list.jobs = [];
+  list.head = 0;
+  return null;
 }
 
 function close_render_queue(queue: RenderQueue) {
@@ -344,16 +407,25 @@ function wake_render_queue(queue: RenderQueue) {
 }
 
 async function run_render_queue(queue: RenderQueue, is_live: () => boolean) {
+  try {
+    await run_render_jobs(queue, is_live);
+  }
+  finally {
+    queue.visibility.disconnect();
+  }
+}
+
+async function run_render_jobs(queue: RenderQueue, is_live: () => boolean) {
   while (is_live()) {
-    if (queue.head === queue.jobs.length) {
+    const job = take_priority_job(queue) ?? take_render_job(queue.normal);
+    if (job === null) {
       if (queue.closed) return;
       await new Promise<void>(r => queue.wake = r);
       continue;
     }
-    const job = queue.jobs[queue.head]!;
-    queue.jobs[queue.head] = null; // let the parsed result be collected
-    queue.head++;
-    job.run();
+    const run = job.run!;
+    job.run = null; // let the parsed result be collected
+    run();
     await new Promise(r => setTimeout(r, 10));
   }
 }
@@ -407,7 +479,11 @@ render queue: run_render_queue takes a 10ms break after every job, which seems
 to yield best UX. Reading and parsing the response is not throttled, and
 package labels are added as soon as their first result is parsed, so the list
 of packages fills in at the speed of the backend while the contents catch up.
-When the user expands a package, its contents move to the front of the queue.
+When a package that is expanded comes into view, by expanding it or scrolling
+to it, its jobs become priority jobs, which run before the rest, the package
+that came into view last first, and so do its new ones while it stays in view.
+A job is a no-op once done, so the copy left in the normal list costs nothing;
+jobs that are no-ops are skipped without a break.
 
 */
 
