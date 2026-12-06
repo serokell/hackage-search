@@ -2,6 +2,7 @@ $neutral-color: #888;
 $bright-color: rgb(227,48,27);
 $light-background-color: #eee;
 $separator-color: #ccc;
+$dark-color: #333;
 $mobile-breakpoint: 600px;
 $code-font-size: 0.875rem;
 // The white strips between the stuck name and status of a package and the
@@ -304,6 +305,7 @@ details > summary::-webkit-details-marker { display: none; }
 .package[open] > summary {
   font-size: $open-package-name-font-size;
   font-weight: bold;
+  color: white;
   line-height: $open-package-name-line-height;
   white-space: nowrap;
   overflow: hidden;
@@ -343,7 +345,7 @@ details > summary::-webkit-details-marker { display: none; }
   position: absolute;
   inset: 0;
   z-index: -1;
-  background: var(--summary-background, white);
+  background: var(--summary-background, $dark-color);
   border: 1px solid $neutral-color;
   border-bottom: none;
   border-radius: 3px 3px 0 0;
@@ -353,7 +355,7 @@ details > summary::-webkit-details-marker { display: none; }
 // an open package.
 .package > summary:focus {
   outline: inherit;
-  --summary-background: #333;
+  --summary-background: #{$dark-color};
   color: white;
 }
 
@@ -515,7 +517,7 @@ hr {
 
 .controls button:hover {
   color: white;
-  background: #333;
+  background: $dark-color;
   border: 1px solid $separator-color;
   text-decoration: none;
 }
