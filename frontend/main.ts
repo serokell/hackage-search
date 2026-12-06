@@ -445,6 +445,12 @@ function instantiate_results_template(): Results {
       failed: false
     };
   results.element.id = "results";
+  // The status of each package sticks just above the footer, whose height
+  // changes, e.g. when the download button is added.
+  new ResizeObserver(entries => {
+    const height = entries[0].borderBoxSize[0].blockSize;
+    (results_element as HTMLElement).style.setProperty("--results-footer-height", `${height}px`);
+  }).observe(results.footer);
   return results;
 }
 
