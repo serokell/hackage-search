@@ -603,7 +603,8 @@ renderFile userfilepath s = H.docTypeHtml $ do
                      \text-align:right;\
                      \padding:3px}\
       \td{padding-left:10px}\
-      \:target{background:#e3301b;color:white}"
+      \:target{background:#e3301b;color:white;\
+                \scroll-margin-top:calc(50vh - 1em)}"
 
 lineNumbers :: [String]
 lineNumbers = map show [1 :: Word ..]
