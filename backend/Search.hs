@@ -24,7 +24,7 @@ import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
 import Data.IORef (IORef, atomicWriteIORef, newIORef, readIORef)
 import Data.List (stripPrefix)
-import Data.Maybe (catMaybes, listToMaybe)
+import Data.Maybe (catMaybes, fromMaybe, listToMaybe)
 import Data.Word (Word8, Word64)
 import GHC.Clock (getMonotonicTime)
 import Foreign.C.Types (CChar, CInt(..), CSize(..))
@@ -37,7 +37,7 @@ import qualified Options.Applicative as Opt
 import Prometheus (register)
 import Prometheus.Metric.GHC (ghcMetrics)
 import Servant ((:<|>)(..), Proxy(..), StreamGet, SourceIO, serveDirectoryFileServer)
-import Servant.API ((:>), Capture, CaptureAll, Get, NewlineFraming, PlainText, Raw)
+import Servant.API ((:>), Capture, CaptureAll, FromHttpApiData(..), Get, NewlineFraming, PlainText, QueryParam, Raw)
 import Servant.HTML.Blaze (HTML)
 import Servant.Prometheus (meters, monitorServant)
 import Servant.Prometheus.Export (MetricsApi, serveMetrics)
@@ -57,13 +57,16 @@ data Config =
     configBindTarget :: BindTarget,
     configHackagePath :: FilePath,
     configFrontEndPath :: FilePath,
-    configCheckMemory :: Bool -- See Note [Startup]
+    configCheckMemory :: Bool, -- See Note [Startup]
+    configSearchMatchLimit :: Word64 -- See Note [Search limits]
   }
 
 type HackageSearchAPI =
     MetricsApi
   :<|>
-    "rg" :> Capture "pattern" String :> StreamGet NewlineFraming PlainText (SourceIO Text)
+    "rg" :> Capture "pattern" String
+         :> QueryParam "limits" ClientLimits -- See Note [Search limits]
+         :> StreamGet NewlineFraming PlainText (SourceIO Text)
   :<|>
     "viewfile" :> CaptureAll "segments" String :> Get '[HTML] H.Html
   :<|>
@@ -93,7 +96,7 @@ foreign import ccall unsafe "hs_corpus_stats"
   c_corpus_stats :: Ptr CorpusObj -> Ptr Word64 -> Ptr Word64 -> Ptr Word64 -> IO ()
 
 foreign import ccall safe "hs_search_new"
-  c_search_new :: Ptr CorpusObj -> Ptr CChar -> CSize -> IO (Ptr SearchObj)
+  c_search_new :: Ptr CorpusObj -> Ptr CChar -> CSize -> Word64 -> Word64 -> Word64 -> IO (Ptr SearchObj)
 
 -- safe: dropping the last reference to an outdated snapshot frees its memory
 foreign import ccall safe "hs_search_free"
@@ -101,6 +104,9 @@ foreign import ccall safe "hs_search_free"
 
 foreign import ccall safe "hs_search_next"
   c_search_next :: Ptr SearchObj -> Ptr (Ptr Word8) -> Ptr CSize -> Ptr Word64 -> IO CInt
+
+foreign import ccall unsafe "hs_search_truncated"
+  c_search_truncated :: Ptr SearchObj -> IO CInt
 
 withUtf8 :: String -> (Ptr CChar -> CSize -> IO a) -> IO a
 withUtf8 s k =
@@ -140,15 +146,17 @@ data SearchStep
   | SearchPackage !Text         -- JSON-encoded package summary, see
                                 --   Note [Package summaries] in backend/core/src/lib.rs
   | SearchPending               -- See Note [Search budget] in backend/core/src/lib.rs
-  | SearchDone
+  | SearchDone !(Maybe Text)    -- the limit by which the search is truncated, if any,
+                                --   see Note [Match limits] in backend/core/src/lib.rs
   | SearchError !Text
 
 -- The semaphore limits how many searches run in Rust at once.
 -- See Note [Search limits]
-withSearch :: QSem -> Corpus -> String -> (IO SearchStep -> IO a) -> IO a
-withSearch slots (Corpus corpus) search_pattern k =
+withSearch :: QSem -> Corpus -> String -> MatchLimits -> (IO SearchStep -> IO a) -> IO a
+withSearch slots (Corpus corpus) search_pattern MatchLimits{fileMatchLimit, packageMatchLimit, searchMatchLimit} k =
   bracket
-    (withSlot (withUtf8 search_pattern (c_search_new corpus)))
+    (withSlot (withUtf8 search_pattern $ \ptr len ->
+      c_search_new corpus ptr len fileMatchLimit packageMatchLimit searchMatchLimit))
     c_search_free $ \search ->
   alloca $ \p_out ->
   alloca $ \p_out_len ->
@@ -162,7 +170,7 @@ withSearch slots (Corpus corpus) search_pattern k =
         next = do
           r <- withSlot (c_search_next search p_out p_out_len p_matches)
           case r of
-            0 -> return SearchDone
+            0 -> SearchDone . truncatedBy <$> c_search_truncated search
             1 -> do
               (file_json, size) <- read_out
               SearchFile file_json size . fromIntegral <$> peek p_matches
@@ -171,6 +179,12 @@ withSearch slots (Corpus corpus) search_pattern k =
             _ -> SearchError . fst <$> read_out
     k next
   where
+    truncatedBy :: CInt -> Maybe Text
+    truncatedBy limit = Text.pack <$> case limit of
+      1 -> Just "file"
+      2 -> Just "package"
+      3 -> Just "search"
+      _ -> Nothing
     withSlot :: IO b -> IO b
     withSlot = bracket_ (waitQSem slots) (signalQSem slots)
     castCChar :: Ptr Word8 -> Ptr CChar
@@ -182,19 +196,45 @@ data SearchEnv = SearchEnv
   { envCorpus :: Corpus
   , envReady :: IORef Bool  -- whether the corpus has been loaded, see Note [Startup]
   , envSlots :: QSem        -- See Note [Search limits]
+  , envSearchMatchLimit :: Word64 -- See Note [Search limits]
   }
 
-searchCorpus :: SearchEnv -> String -> SourceT IO Text
-searchCorpus SearchEnv{envCorpus, envReady, envSlots} search_pattern
+-- See Note [Match limits] in backend/core/src/lib.rs
+data MatchLimits = MatchLimits
+  { fileMatchLimit :: Word64
+  , packageMatchLimit :: Word64
+  , searchMatchLimit :: Word64
+  }
+
+-- The file and package match limits, as in ?limits=N,M. See Note [Search limits]
+data ClientLimits = ClientLimits Word64 Word64
+
+instance FromHttpApiData ClientLimits where
+  parseQueryParam t
+    | [n, m] <- Text.splitOn (Text.pack ",") t
+    , Right file_limit <- parseQueryParam n
+    , Right package_limit <- parseQueryParam m
+    = Right (ClientLimits file_limit package_limit)
+    | otherwise = Left (Text.pack "expected limits=N,M (per file, per package)")
+
+searchCorpus :: SearchEnv -> String -> Maybe ClientLimits -> SourceT IO Text
+searchCorpus SearchEnv{envCorpus, envReady, envSlots, envSearchMatchLimit} search_pattern client_limits
   | length search_pattern > maxPatternLength = -- See Note [Search limits]
       source [jsonEncodeErr (Text.pack ("The query is longer than " ++ show maxPatternLength ++ " characters"))]
   | otherwise =
       SourceT $ \k -> do
         ready <- readIORef envReady -- See Note [Startup]
         if ready
-          then withSearch envSlots envCorpus search_pattern (\next -> searchResults next >>= k)
+          then withSearch envSlots envCorpus search_pattern limits (\next -> searchResults next >>= k)
           else k (Yield still_loading Stop)
   where
+    ClientLimits file_limit package_limit =
+      fromMaybe (ClientLimits defaultFileMatchLimit defaultPackageMatchLimit) client_limits
+    limits = MatchLimits
+      { fileMatchLimit = file_limit
+      , packageMatchLimit = package_limit
+      , searchMatchLimit = envSearchMatchLimit
+      }
     still_loading = jsonEncodeErr (Text.pack "The search index is still loading, please try again in a minute")
 
 -- Stream the results of a search, followed by a summary or an error.
@@ -209,7 +249,7 @@ searchResults next = do
           step <- next
           case step of
             SearchPending -> return (go sent total)
-            SearchDone -> return (Yield (jsonEncodeSummary total) Stop)
+            SearchDone truncated -> return (Yield (jsonEncodeSummary total truncated) Stop)
             SearchError err -> return (Yield (jsonEncodeErr err) Stop)
             SearchPackage summary_json -> return (Yield summary_json (go sent total))
             SearchFile file_json size matches -> do
@@ -225,6 +265,12 @@ maxPatternLength, searchTimeLimit :: Int
 maxPatternLength = 1000 -- characters
 searchTimeLimit = 120   -- seconds
 
+-- See Note [Search limits]
+defaultFileMatchLimit, defaultPackageMatchLimit, defaultSearchMatchLimit :: Word64
+defaultFileMatchLimit = 100
+defaultPackageMatchLimit = 500
+defaultSearchMatchLimit = 50000
+
 {- Note [Search limits]
 ~~~~~~~~~~~~~~~~~~~~~~~
 The query comes from untrusted users, so a search is bounded in several ways:
@@ -237,6 +283,13 @@ The query comes from untrusted users, so a search is bounded in several ways:
     can run for a long time. A search is stopped with an error after
     'searchTimeLimit' seconds, including the time spent waiting on the rate
     limiter, see Note [Rate limiting].
+  * A file and a package stop being searched once they have more matches
+    than the client asks for with ?limits=N,M ('defaultFileMatchLimit' and
+    'defaultPackageMatchLimit' if not given), and once the whole search has
+    more than --search-match-limit
+    ('defaultSearchMatchLimit' if not given), which takes precedence, every
+    package after that is only searched up to its first matching line. See
+    Note [Match limits] in backend/core/src/lib.rs.
   * Safe foreign calls don't occupy a capability, so -N doesn't bound how many
     searches scan the corpus at once. A semaphore with one slot per capability
     does. A slot is held for one step of the search (see Note [Search budget]
@@ -289,7 +342,7 @@ hackageSearchServer :: Config -> SearchEnv -> Server HackageSearchAPI
 hackageSearchServer config env =
   serveMetrics :<|> searchH :<|> viewfileH :<|> frontendH
   where
-    searchH q = return (searchCorpus env q)
+    searchH q client_limits = return (searchCorpus env q client_limits)
     viewfileH q = do
       mResult <- liftIO (viewFile config q)
       case mResult of
@@ -492,12 +545,13 @@ jsonEncodeErr err =
     JSON.pairStr "type" (JSON.toEncoding "error") <>
     JSON.pairStr "message" (JSON.toEncoding err)
 
-jsonEncodeSummary :: Int -> Text
-jsonEncodeSummary matches =
+jsonEncodeSummary :: Int -> Maybe Text -> Text
+jsonEncodeSummary matches truncated =
   jsonEncodingToText $
   JSON.pairs $
     JSON.pairStr "type" (JSON.toEncoding "summary") <>
-    JSON.pairStr "matches" (JSON.toEncoding matches)
+    JSON.pairStr "matches" (JSON.toEncoding matches) <>
+    foldMap (JSON.pairStr "truncated" . JSON.toEncoding) truncated
 
 jsonEncodingToText :: JSON.Encoding -> Text
 jsonEncodingToText =
@@ -516,12 +570,15 @@ configOptP = do
   configFrontEndPath <- Opt.strOption (Opt.long "frontend" <> Opt.metavar "PATH")
   configCheckMemory <- Opt.switch (Opt.long "check-memory" <>
     Opt.help "Exit before serving if there isn't enough memory for the corpus")
-  pure Config{configBindTarget, configHackagePath, configFrontEndPath, configCheckMemory}
+  configSearchMatchLimit <- Opt.option Opt.auto (Opt.long "search-match-limit" <> Opt.metavar "N" <>
+    Opt.value defaultSearchMatchLimit <> Opt.showDefault <>
+    Opt.help "Once a search has more matches than this, show only the first in each further package")
+  pure Config{configBindTarget, configHackagePath, configFrontEndPath, configCheckMemory, configSearchMatchLimit}
 
 main :: IO ()
 main = do
   register ghcMetrics
-  config@Config{configBindTarget, configCheckMemory} <-
+  config@Config{configBindTarget, configCheckMemory, configSearchMatchLimit} <-
     Opt.execParser $
       Opt.info (configOptP <**> Opt.helper)
         (Opt.fullDesc <> Opt.header "Hackage Search")
@@ -529,7 +586,8 @@ main = do
   corpus <- newCorpus
   ready <- newIORef False
   slots <- newQSem =<< getNumCapabilities -- See Note [Search limits]
-  let env = SearchEnv{envCorpus = corpus, envReady = ready, envSlots = slots}
+  let env = SearchEnv{envCorpus = corpus, envReady = ready, envSlots = slots,
+                      envSearchMatchLimit = configSearchMatchLimit}
   mtrs <- register $ meters hackageSearchAPI
   race_ (watchManifest config env) $ -- See Note [Corpus refresh]
     runServer configBindTarget . monitorServant mtrs . serve hackageSearchAPI $

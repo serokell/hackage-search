@@ -209,6 +209,9 @@ it costs about as much as rendering its output.
     `entry_size`), evicting the least recently used entries.
   * Only searches that run to completion are cached, not failed or abandoned
     ones.
+  * Entries are keyed by the file and package match limits as well as the
+    pattern, since replaying an entry relies on them, see Note [Match limits].
+    The search match limit is the same for all searches.
   * A FileRef is only meaningful for the snapshot it came from, so entries are
     tagged with a snapshot generation, and the cache is cleared on every
     update. A search that started before an update doesn't populate the new
@@ -226,15 +229,18 @@ struct FileRef {
 
 type CacheEntry = Arc<[FileRef]>;
 
+/// The pattern and the file and package match limits of a search.
+type CacheKey = (Box<str>, u64, u64);
+
 struct Cache {
     generation: u64,
-    entries: LruCache<Box<str>, CacheEntry>,
+    entries: LruCache<CacheKey, CacheEntry>,
     size: usize,
 }
 
-fn entry_size(pattern: &str, entry: &CacheEntry) -> usize {
+fn entry_size(key: &CacheKey, entry: &CacheEntry) -> usize {
     const OVERHEAD: usize = 128; // hash table slot, LRU links, allocation headers
-    OVERHEAD + pattern.len() + std::mem::size_of_val(&**entry)
+    OVERHEAD + key.0.len() + std::mem::size_of_val(&**entry)
 }
 
 impl Cache {
@@ -242,20 +248,20 @@ impl Cache {
         Cache { generation: 0, entries: LruCache::unbounded(), size: 0 }
     }
 
-    fn get(&mut self, generation: u64, pattern: &str) -> Option<CacheEntry> {
+    fn get(&mut self, generation: u64, key: &CacheKey) -> Option<CacheEntry> {
         if generation != self.generation {
             return None;
         }
-        self.entries.get(pattern).cloned()
+        self.entries.get(key).cloned()
     }
 
-    fn insert(&mut self, generation: u64, pattern: &str, entry: CacheEntry) {
+    fn insert(&mut self, generation: u64, key: CacheKey, entry: CacheEntry) {
         if generation != self.generation {
             return; // the search used an outdated snapshot
         }
-        self.size += entry_size(pattern, &entry);
-        if let Some(old) = self.entries.put(pattern.into(), entry) {
-            self.size -= entry_size(pattern, &old);
+        self.size += entry_size(&key, &entry);
+        if let Some((key, old)) = self.entries.push(key, entry) {
+            self.size -= entry_size(&key, &old);
         }
         while self.size > CACHE_CAPACITY {
             let Some((k, v)) = self.entries.pop_lru() else { break };
@@ -276,11 +282,38 @@ const SEARCH_PENDING: c_int = 2;
 const SEARCH_ERROR: c_int = 3;
 const SEARCH_PACKAGE: c_int = 4;
 
+/// The scope of a match limit, from the narrowest. See Note [Match limits]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Limit {
+    File = 1,
+    Package = 2,
+    Search = 3,
+}
+
+impl Limit {
+    fn name(self) -> &'static str {
+        match self {
+            Limit::File => "file",
+            Limit::Package => "package",
+            Limit::Search => "search",
+        }
+    }
+}
+
 /// A matching file.
 struct FileResult {
     file: FileRef,
     json: Box<[u8]>,
     matches: u64,
+    truncated: Option<Limit>, // See Note [Match limits]
+}
+
+/// The package of the results returned so far. See Note [Package summaries]
+#[derive(Clone, Copy)]
+struct PackageProgress {
+    package: u32,
+    matches: u64,
+    truncated: Option<Limit>, // See Note [Match limits]
 }
 
 /// Which files a search goes through.
@@ -296,9 +329,17 @@ struct Running {
     searcher: Searcher,
     plan: Plan,
     current: Option<FileResult>, // the last returned result
-    // The package of the results returned so far, and their matches in it,
-    // until its summary is returned. See Note [Package summaries]
-    package: Option<(u32, u64)>,
+    // Until its summary is returned. See Note [Package summaries]
+    package: Option<PackageProgress>,
+    matches: u64, // in the results returned so far
+    // A file, a package, and the whole search, stop being searched once they
+    // have more matches than these. See Note [Match limits]
+    file_match_limit: u64,
+    package_match_limit: u64,
+    search_match_limit: u64,
+    // Of the results returned so far, see Note [Match limits]. Once it's
+    // Limit::Search, only the first matching line of each package is returned.
+    truncated: Option<Limit>,
     summary: Vec<u8>, // the last returned package summary
     // Files returned so far and the size of their output, while it's small
     // enough to be cached. See Note [Result cache]
@@ -313,9 +354,10 @@ enum State {
 
 pub struct Search {
     corpus: &'static Corpus,
-    pattern: Box<str>,
+    key: CacheKey, // See Note [Result cache]
     snapshot: Arc<Snapshot>,
     state: State,
+    truncated: Option<Limit>, // that of Running, kept once it's done
     error: Vec<u8>, // the error message, valid until the next call
 }
 
@@ -339,9 +381,20 @@ fn build_searcher() -> Searcher {
     SearcherBuilder::new().line_number(true).before_context(2).after_context(2).build()
 }
 
-fn new_search(corpus: &'static Corpus, pattern: &str) -> Search {
+fn new_search(
+    corpus: &'static Corpus,
+    pattern: &str,
+    file_match_limit: u64,
+    package_match_limit: u64,
+    search_match_limit: u64,
+) -> Search {
+    // The limit of the search takes precedence. A limit above that of a wider
+    // scope has the same effect as it, so it shares cache entries with it.
+    let package_match_limit = package_match_limit.min(search_match_limit);
+    let file_match_limit = file_match_limit.min(package_match_limit);
+    let key: CacheKey = (pattern.into(), file_match_limit, package_match_limit);
     let snapshot = corpus.snapshot();
-    let cached = lock(&corpus.cache).get(snapshot.generation, pattern);
+    let cached = lock(&corpus.cache).get(snapshot.generation, &key);
     let state = match build_matcher(pattern) {
         Err(e) => State::Failed(e),
         Ok(matcher) => State::Running(Box::new(Running {
@@ -349,6 +402,11 @@ fn new_search(corpus: &'static Corpus, pattern: &str) -> Search {
             searcher: build_searcher(),
             current: None,
             package: None,
+            matches: 0,
+            file_match_limit,
+            package_match_limit,
+            search_match_limit,
+            truncated: None,
             summary: Vec::new(),
             recording: if cached.is_some() { None } else { Some((Vec::new(), 0)) },
             plan: match cached {
@@ -357,7 +415,7 @@ fn new_search(corpus: &'static Corpus, pattern: &str) -> Search {
             },
         })),
     };
-    Search { corpus, pattern: pattern.into(), snapshot, state, error: Vec::new() }
+    Search { corpus, key, snapshot, state, truncated: None, error: Vec::new() }
 }
 
 struct FileSink<'a> {
@@ -365,6 +423,7 @@ struct FileSink<'a> {
     lines: Vec<u8>, // JSON array elements, comma-separated
     matched_lines: u64,
     matches: u64,
+    limit: u64, // the search of the file stops once `matches` exceeds it
 }
 
 impl FileSink<'_> {
@@ -432,7 +491,7 @@ impl Sink for FileSink<'_> {
 
     fn matched(&mut self, _: &Searcher, mat: &SinkMatch<'_>) -> io::Result<bool> {
         self.push_line(mat.line_number(), mat.bytes(), true)?;
-        Ok(true)
+        Ok(self.matches <= self.limit)
     }
 
     fn context(&mut self, _: &Searcher, ctx: &SinkContext<'_>) -> io::Result<bool> {
@@ -445,15 +504,18 @@ fn trim_line_terminator(line: &[u8]) -> &[u8] {
     line.strip_suffix(b"\n").unwrap_or(line)
 }
 
+/// Search a file, stopping once it has more than `limit` matches, which are
+/// those left under the given limit.
 fn search_file(
     searcher: &mut Searcher,
     matcher: &RegexMatcher,
     snapshot: &Snapshot,
     file_ref: FileRef,
+    (limit, scope): (u64, Limit),
 ) -> Result<Option<FileResult>, String> {
     let package = &snapshot.packages[file_ref.package as usize];
     let file = &package.files[file_ref.file as usize];
-    let mut sink = FileSink { matcher, lines: Vec::new(), matched_lines: 0, matches: 0 };
+    let mut sink = FileSink { matcher, lines: Vec::new(), matched_lines: 0, matches: 0, limit };
     searcher
         .search_slice(matcher, &package.data[file.start..file.end], &mut sink)
         .map_err(|e| e.to_string())?;
@@ -467,8 +529,14 @@ fn search_file(
     serde_json::to_writer(&mut out, &*file.path).unwrap();
     out.extend_from_slice(b",\"lines\":[");
     out.extend_from_slice(&sink.lines);
-    out.extend_from_slice(b"]}");
-    Ok(Some(FileResult { file: file_ref, json: out.into_boxed_slice(), matches: sink.matches }))
+    out.extend_from_slice(b"]");
+    let truncated = (sink.matches > limit).then_some(scope);
+    if let Some(scope) = truncated {
+        out.extend_from_slice(b",\"truncated\":");
+        serde_json::to_writer(&mut out, scope.name()).unwrap();
+    }
+    out.extend_from_slice(b"}");
+    Ok(Some(FileResult { file: file_ref, json: out.into_boxed_slice(), matches: sink.matches, truncated }))
 }
 
 impl Running {
@@ -494,6 +562,22 @@ impl Running {
         }
     }
 
+    /// Skip the rest of the files of the given package, the current one.
+    fn skip_package(&mut self, snapshot: &Snapshot, package: u32) {
+        match &mut self.plan {
+            Plan::All { package_ix, file_ix } => {
+                if *package_ix == package as usize {
+                    *file_ix = snapshot.packages[*package_ix].files.len();
+                }
+            }
+            Plan::Listed { files, ix } => {
+                while files.get(*ix).is_some_and(|f| f.package == package) {
+                    *ix += 1;
+                }
+            }
+        }
+    }
+
     /// Whether the files of the given package have all been searched.
     fn is_past_package(&self, snapshot: &Snapshot, package: u32) -> bool {
         match &self.plan {
@@ -505,19 +589,20 @@ impl Running {
     }
 
     /// Search files until one matches, the package of the results so far is
-    /// done, the budget is exhausted, or there are no more files.
+    /// done, the budget is exhausted, or there are no more files to search.
     /// See Note [Search budget] and Note [Package summaries]
     fn scan(&mut self, snapshot: &Snapshot) -> Result<Scan, String> {
         let mut scanned = 0;
         while scanned < SEARCH_BUDGET {
-            if let Some((package, _)) = self.package
-                && self.is_past_package(snapshot, package)
+            if let Some(progress) = self.package
+                && self.is_past_package(snapshot, progress.package)
             {
                 return Ok(Scan::PackageDone);
             }
             let Some((file_ref, size)) = self.next_file(snapshot) else { break };
             scanned += size;
-            if let Some(result) = search_file(&mut self.searcher, &self.matcher, snapshot, file_ref)? {
+            let limit = self.limit_left();
+            if let Some(result) = search_file(&mut self.searcher, &self.matcher, snapshot, file_ref, limit)? {
                 return Ok(Scan::File(result));
             }
         }
@@ -531,14 +616,37 @@ impl Running {
         }
     }
 
+    /// The matches left under the nearest limit, for the next file.
+    fn limit_left(&self) -> (u64, Limit) {
+        if self.truncated == Some(Limit::Search) {
+            return (0, Limit::Search); // the first matching line exceeds it
+        }
+        // A file of a new package only comes after the summary of the last.
+        let package_left = self.package_match_limit - self.package.map_or(0, |p| p.matches);
+        let search_left = self.search_match_limit - self.matches;
+        // On a tie, the wider limit is the one that counts, since it's
+        // exceeded as well.
+        if search_left <= package_left && search_left <= self.file_match_limit {
+            (search_left, Limit::Search)
+        } else if package_left <= self.file_match_limit {
+            (package_left, Limit::Package)
+        } else {
+            (self.file_match_limit, Limit::File)
+        }
+    }
+
     /// The summary of the package of the results returned so far.
     fn finish_package(&mut self, snapshot: &Snapshot) -> Next {
-        let (package_ix, matches) = self.package.take().unwrap();
+        let progress = self.package.take().unwrap();
         self.summary.clear();
         self.summary.extend_from_slice(b"{\"type\":\"package\",\"package\":");
-        serde_json::to_writer(&mut self.summary, &*snapshot.packages[package_ix as usize].id).unwrap();
+        serde_json::to_writer(&mut self.summary, &*snapshot.packages[progress.package as usize].id).unwrap();
         self.summary.extend_from_slice(b",\"matches\":");
-        serde_json::to_writer(&mut self.summary, &matches).unwrap();
+        serde_json::to_writer(&mut self.summary, &progress.matches).unwrap();
+        if let Some(limit) = progress.truncated {
+            self.summary.extend_from_slice(b",\"truncated\":");
+            serde_json::to_writer(&mut self.summary, limit.name()).unwrap();
+        }
         self.summary.extend_from_slice(b"}");
         Next::Package { json: self.summary.as_ptr(), len: self.summary.len() }
     }
@@ -558,7 +666,7 @@ impl Running {
 enum Scan {
     File(FileResult),
     PackageDone,
-    Stopped, // the budget is exhausted, or there are no more files
+    Stopped, // the budget is exhausted, or there are no more files to search
 }
 
 enum Next {
@@ -582,16 +690,27 @@ fn search_next(search: &mut Search) -> Result<Next, String> {
                 return Ok(Next::Pending);
             }
             if let Some((files, _)) = running.recording.take() {
-                lock(&search.corpus.cache).insert(search.snapshot.generation, &search.pattern, files.into());
+                lock(&search.corpus.cache).insert(search.snapshot.generation, search.key.clone(), files.into());
             }
+            search.truncated = running.truncated;
             search.state = State::Done;
             return Ok(Next::Done);
         }
     };
     // scan stops at the end of a package with results, so this result is
     // from the same package or starts a new one.
-    let matches = running.package.map_or(0, |(_, matches)| matches);
-    running.package = Some((result.file.package, matches + result.matches));
+    let previous = running.package;
+    running.package = Some(PackageProgress {
+        package: result.file.package,
+        matches: previous.map_or(0, |p| p.matches) + result.matches,
+        truncated: previous.and_then(|p| p.truncated).max(result.truncated),
+    });
+    running.matches += result.matches;
+    running.truncated = running.truncated.max(result.truncated);
+    // A file cut short at its own limit doesn't stop the package.
+    if result.truncated >= Some(Limit::Package) {
+        running.skip_package(&search.snapshot, result.file.package);
+    }
     running.record(&result);
     let result = running.current.insert(result);
     Ok(Next::File { json: result.json.as_ptr(), len: result.json.len(), matches: result.matches })
@@ -610,6 +729,42 @@ the package has been searched. So once a package has results, scan checks
 before each file whether it has gone past that package, and if so, stops for
 the summary to be returned. A search that ends with an error or is abandoned
 doesn't summarise its last package.
+*/
+
+/* Note [Match limits]
+~~~~~~~~~~~~~~~~~~~~~~~
+A file stops being searched once it has more than `file_match_limit` matches, a
+package once it has more than `package_match_limit`, and the whole search once
+it has more than `search_match_limit`, since a pattern that matches that often
+(e.g. `the` or `import`) would otherwise produce a flood of results that nobody
+reads. The file and package limits are up to the client, while the search limit
+is set by the server and takes precedence (see Search.hs).
+
+Each file is searched with the matches left under the nearest limit (see
+limit_left), and cut short after the line that exceeds it, so its matches are
+a little over the limit, depending on that line. If that was the limit of the
+file, the search goes on with the next file. Otherwise the rest of the package
+is skipped (see skip_package).
+
+A file, a package, or the whole search is *truncated* if it has more matches
+than it shows, because of a limit, and its result, summary, or the summary of
+the search says which one with `"truncated":"file"`, `"package"` or `"search"`:
+the widest limit that cut short any file in it. So a package that says "file"
+was searched to the end, while one that says "package" or "search" was not.
+
+Past the limit of the search, the search goes on, but only up to the first
+matching line of each package, which is truncated by the limit of the search.
+That way the client still learns of every matching package, so the number of
+them is accurate, and each one has at least a match to show. This costs a line
+of output per package on top of the limit, a few thousand at most, and less
+searching than the rest of a full search would. The first package truncated by
+the limit of the search is the one in which it was reached.
+
+hs_search_truncated tells how the search is truncated, for Search.hs to say so
+in the summary of the search.
+
+Files are searched in the same order on a replay of a cache entry, which lists
+the files found up to the limits, so a replay truncates at the same points.
 */
 
 ///////////////////////////////// C ABI ////////////////////////////////////////
@@ -703,16 +858,27 @@ pub unsafe extern "C" fn hs_search_new(
     corpus: *const Corpus,
     pattern: *const c_char,
     pattern_len: usize,
+    file_match_limit: u64,
+    package_match_limit: u64,
+    search_match_limit: u64,
 ) -> *mut Search {
     // The corpus is never freed.
     let corpus: &'static Corpus = unsafe { &*corpus };
     let pattern = unsafe { str_arg(pattern, pattern_len) };
-    Box::into_raw(Box::new(new_search(corpus, &pattern)))
+    Box::into_raw(Box::new(new_search(corpus, &pattern, file_match_limit, package_match_limit, search_match_limit)))
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hs_search_free(search: *mut Search) {
     drop(unsafe { Box::from_raw(search) });
+}
+
+/// How the search is truncated, once it returned SEARCH_DONE: 0 if it isn't,
+/// or the widest limit that cut short a file, 1 for the limit of a file, 2 of a
+/// package, 3 of the search. See Note [Match limits]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hs_search_truncated(search: *const Search) -> c_int {
+    unsafe { (*search).truncated.map_or(0, |limit| limit as c_int) }
 }
 
 /// Advance the search. Returns one of:
@@ -763,9 +929,18 @@ mod tests {
 
     fn render(pattern: &str, line: &str) -> String {
         let matcher = build_matcher(pattern).unwrap();
-        let mut sink = FileSink { matcher: &matcher, lines: Vec::new(), matched_lines: 0, matches: 0 };
+        let mut sink = FileSink { matcher: &matcher, lines: Vec::new(), matched_lines: 0, matches: 0, limit: u64::MAX };
         sink.push_line(Some(1), line.as_bytes(), true).unwrap();
         String::from_utf8(sink.lines).unwrap()
+    }
+
+    #[test]
+    fn stops_past_the_limit() {
+        let matcher = build_matcher("a").unwrap();
+        let mut sink = FileSink { matcher: &matcher, lines: Vec::new(), matched_lines: 0, matches: 0, limit: 2 };
+        build_searcher().search_slice(&matcher, b"a\naa\na\na\n", &mut sink).unwrap();
+        // The second line takes it past the limit; the rest is not searched.
+        assert_eq!((sink.matched_lines, sink.matches), (2, 3));
     }
 
     #[test]
@@ -810,7 +985,7 @@ mod tests {
             // The first search populates the cache, the second one replays it.
             for expected_cached in [0, 1] {
                 assert_eq!(cached(), expected_cached);
-                let search = hs_search_new(corpus, pattern.as_ptr().cast(), pattern.len());
+                let search = hs_search_new(corpus, pattern.as_ptr().cast(), pattern.len(), u64::MAX, u64::MAX, u64::MAX);
                 let (mut out, mut out_len, mut matches) = (std::ptr::null(), 0, 0);
                 macro_rules! next {
                     () => { hs_search_next(search, &mut out, &mut out_len, &mut matches) };
@@ -840,7 +1015,7 @@ mod tests {
             assert_eq!(cached(), 1);
             // Errors are reported once, and not cached.
             let bad = "(";
-            let search = hs_search_new(corpus, bad.as_ptr().cast(), bad.len());
+            let search = hs_search_new(corpus, bad.as_ptr().cast(), bad.len(), u64::MAX, u64::MAX, u64::MAX);
             let (mut out, mut out_len, mut matches) = (std::ptr::null(), 0, 0);
             assert_eq!(hs_search_next(search, &mut out, &mut out_len, &mut matches), SEARCH_ERROR);
             assert_eq!(hs_search_next(search, &mut out, &mut out_len, &mut matches), SEARCH_DONE);

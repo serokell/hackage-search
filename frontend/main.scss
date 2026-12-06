@@ -279,6 +279,15 @@ main {
   border-radius: 0 0 3px 3px;
 }
 
+// A package that the backend stopped searching, since it has too many matches.
+.package-status.interrupted {
+  color: white;
+}
+
+.package-status.interrupted::before {
+  background: $bright-color;
+}
+
 details > summary { list-style-type: none; }
 details > summary::marker { display: none; }
 details > summary::-webkit-details-marker { display: none; }
