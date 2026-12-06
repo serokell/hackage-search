@@ -119,6 +119,13 @@ window.onload = function () {
     search_field.value = search_q;
     run_search(search_q);
   }
+  // The package and file names in the results stick below the search bar,
+  // whose height changes, e.g. when the controls wrap on a narrow screen.
+  const search = document.querySelector(".search")!;
+  new ResizeObserver(entries => {
+    const height = entries[0].borderBoxSize[0].blockSize;
+    document.documentElement.style.setProperty("--search-height", `${height}px`);
+  }).observe(search);
   const button_expand_all = document.getElementById("button-expand-all")!;
   const button_collapse_all = document.getElementById("button-collapse-all")!;
   button_expand_all.addEventListener("click", event => { set_details_open(true) });

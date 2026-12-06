@@ -4,19 +4,31 @@ $light-background-color: #eee;
 $separator-color: #ccc;
 $mobile-breakpoint: 600px;
 $code-font-size: 0.875rem;
-// The white strip between the stuck status of a package and the rest of the
-// page.
+// The white strips between the stuck name and status of a package and the
+// rest of the page.
 $package-gap: 1rem;
+$package-status-line-height: 1.25;
+$package-status-padding: 0.5rem;
+// Fixed by keeping the status on one line, so that the package name can stop
+// above it without measuring it.
+$package-status-height: calc(#{$package-status-line-height * 1rem} + #{2 * $package-status-padding});
 
 // The stacking order of the sticky elements. Each of them needs a z-index to
 // stay above the results scrolling underneath it, which are not positioned.
 // They also overlap each other, e.g. as a package is pushed out of view or
 // on a short screen, and then the outer element is drawn over the inner one:
-// the page chrome over the package. Without distinct values, whichever comes
-// later in the document would be on top.
-$z-package: 2;          // the status of a package
+// the page chrome over the package, and the package over the file. Without
+// distinct values, whichever comes later in the document would be on top.
+$z-file-name: 1;
+$z-package: 2;          // the name and the status of a package
 $z-results-footer: 3;
 $z-search: 4;
+$open-package-name-font-size: 1.5rem;
+$open-package-name-line-height: 1.25;
+$package-name-padding: 5px;
+// Fixed by keeping the name on one line, so that the file names can stick
+// below it without measuring it.
+$open-package-name-height: calc(#{$open-package-name-font-size * $open-package-name-line-height} + #{2 * $package-name-padding + 1px});
 
 @font-face {
   font-family: 'Kenyan Coffee';
@@ -216,9 +228,15 @@ main {
   // Covers the square corners of the package border, see below.
   background: white;
   // Same spacing as above the file name in `.result`, which also keeps it
-  // away from the scrollbar of the result above.
-  margin-top: 1em;
-  padding: 0.5em;
+  // away from the scrollbar of the result above. A variable for the sake of
+  // `.package[open] > summary + *`.
+  --margin-top: 1em;
+  margin-top: var(--margin-top);
+  padding: $package-status-padding;
+  line-height: $package-status-line-height;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   // Sticks to the bottom of the viewport, above the results footer, while
   // the package is expanded and longer than the screen.
   position: sticky;
@@ -233,8 +251,9 @@ main {
   // do not run into each other while the status is stuck. It also covers the
   // results and the side borders of the package scrolling underneath. Once
   // the status is not stuck, it lies over the empty space below the package.
-  // A shadow extends the status down by its offset, the status being taller
-  // than that.
+  // A shadow rather than a pseudo-element outside the status, which Safari
+  // clips to the status, since it has overflow. It extends the status down
+  // by its offset, the status being taller than that.
   box-shadow: 0 $package-gap 0 white;
 }
 
@@ -266,24 +285,75 @@ details > summary::-webkit-details-marker { display: none; }
 }
 
 .package[open] {
+  // Room for the white strip above the name (see the `box-shadow` of `summary`), so that it
+  // covers nothing once the name is not stuck.
+  margin-top: $package-gap;
   margin-bottom: 2em;
   display: block;
 }
 
 .package > summary {
-  padding: 5px;
+  padding: $package-name-padding;
   cursor: pointer;
   user-select: none;
+  background: var(--summary-background, none);
 }
 
+// Sticks to the top of the viewport, below the search bar, while the package
+// is longer than the screen.
 .package[open] > summary {
-  font-size: 1.5em;
+  font-size: $open-package-name-font-size;
   font-weight: bold;
+  line-height: $open-package-name-line-height;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  position: sticky;
+  top: calc(var(--search-height, 0px) + #{$package-gap});
+  z-index: $z-package;
+  // Lies over the top and side borders of the package, so that it can draw
+  // its own with rounded corners, which stay in view while stuck. The padding
+  // makes up for it, keeping the name in place.
+  margin: -1px -1px 0;
+  padding: $package-name-padding + 1px $package-name-padding + 1px $package-name-padding;
+  // Covers the square corners of the package border, see `::before`.
+  background: white;
+  // A white strip between the name and the search bar, so that the two do
+  // not run into each other while the name is stuck, like the one below
+  // `.package-status`.
+  box-shadow: 0 (-$package-gap) 0 white;
+  // A sticky element stays within its parent including its margins, so this
+  // stops the name where the status begins, at the end of the package, rather
+  // than letting it scroll over the status. The status lies over the border
+  // of the package, hence the pixel less.
+  margin-bottom: calc(#{$package-status-height} - 1px);
 }
 
+// Takes back the margin of the package name, so that it affects nothing
+// else. Margins that meet add up when one of them is negative, whether or not
+// they collapse.
+.package[open] > summary + * {
+  margin-top: calc(var(--margin-top, 0px) - #{$package-status-height} + 1px);
+}
+
+// The background and the borders of an open package name, like those of
+// `.package-status::before`, with the focus and hover background.
+.package[open] > summary::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: var(--summary-background, white);
+  border: 1px solid $neutral-color;
+  border-bottom: none;
+  border-radius: 3px 3px 0 0;
+}
+
+// A variable rather than the background itself, which `::before` draws for
+// an open package.
 .package > summary:focus {
   outline: inherit;
-  background: #333;
+  --summary-background: #333;
   color: white;
 }
 
@@ -291,7 +361,7 @@ details > summary::-webkit-details-marker { display: none; }
 // too, and would keep it after a tap or scroll, so it is styled only for mice.
 @media (hover: hover) {
   .package > summary:hover {
-    background: $bright-color;
+    --summary-background: #{$bright-color};
     color: white;
   }
 }
@@ -342,6 +412,17 @@ h3 {
   margin: 0;
 }
 
+// Sticks to the top of the viewport, below the package name, while the file
+// is longer than the screen, so that it is clear which file the lines are in.
+.result > h3 {
+  position: sticky;
+  top: calc(var(--search-height, 0px) + #{$package-gap} + #{$open-package-name-height});
+  z-index: $z-file-name;
+  background: white;
+  padding: 0.5em 0;
+  border-bottom: 1px solid $separator-color;
+}
+
 hr {
   border: none;
   border-top: 1px solid $separator-color;
@@ -350,8 +431,14 @@ hr {
 }
 
 .result {
-  padding: 1em;
+  padding: 0.5em 1em 1em;
+}
+
+// Scrolls long lines horizontally. Not done by `.result` itself, since
+// a scroll container would keep the file name from sticking.
+.result-scroll {
   overflow-x: auto;
+  padding-top: 0.5em;
 }
 
 .omission-bar {
@@ -460,11 +547,19 @@ hr {
   }
 
   .result {
-    padding: 0.5em;
+    padding: 0.25em 0.5em 0.5em;
+  }
+
+  .result > h3 {
+    padding: 0.25em 0;
+  }
+
+  .result-scroll {
+    padding-top: 0.25em;
   }
 
   .package-status {
-    margin-top: 0.5em;
+    --margin-top: 0.5em;
   }
 
   .results-footer {
