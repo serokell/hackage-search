@@ -23,6 +23,12 @@ in {
       default = "/run/hackage-search/server.sock";
     };
 
+    searchMatchLimit = mkOption {
+      description = "Once a search has more matches than this, show only the first in each further package (the server's default if null)";
+      type = with types; nullOr ints.positive;
+      default = null;
+    };
+
     package = mkOption {
       description = "A hackage-search package";
       type = with types; str;
@@ -75,8 +81,10 @@ in {
             if ! isNull cfg.socket
             then "--unix ${cfg.socket}"
             else "--port ${toString cfg.port}";
+            limit = optionalString (! isNull cfg.searchMatchLimit)
+              " --search-match-limit ${toString cfg.searchMatchLimit}";
           in ''
-            hackage-search ${serve} --frontend "${cfg.package}/html" --hackage "$CACHE_DIRECTORY"
+            hackage-search ${serve}${limit} --frontend "${cfg.package}/html" --hackage "$CACHE_DIRECTORY"
           '';
 
         startLimitBurst = mkDefault 5;

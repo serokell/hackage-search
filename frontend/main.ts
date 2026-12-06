@@ -2,21 +2,29 @@
 
 const utf8_decoder = new TextDecoder("utf-8");
 
+// A file, a package, or the whole search is truncated if it has more matches
+// than it shows, because of a match limit, the widest that cut short any file
+// in it. See Note [Match limits] in backend/core/src/lib.rs
+type Limit = "file" | "package" | "search"
+
 type SearchOut =
   | {
       type: "file"
       package: string
       path: string
       lines: SearchOutLine[]
+      truncated?: Limit
     }
   | {
       type: "package"
       package: string
       matches: number
+      truncated?: Limit
     }
   | {
       type: "summary"
       matches: number
+      truncated?: Limit
     }
   | {
       type: "error"
@@ -42,6 +50,7 @@ type PkgResult =
     pending: number // file results that are parsed but not yet rendered
     jobs: JobList // render jobs of its files not yet taken as priority jobs
     summary: string | null // set once the backend has sent all of its file results
+    truncated: Limit | null
     visible: boolean // expanded and in view, so its jobs are priority jobs
   }
 
@@ -63,6 +72,7 @@ type SearchDownload =
   {
     query: string
     matches: number
+    truncated: Limit | null
     packages: SearchDownloadPkg[]
   }
 
@@ -70,6 +80,7 @@ type SearchDownloadPkg =
   {
     name: string
     matches: number
+    truncated: Limit | null
     files: SearchDownloadFile[]
   }
 
@@ -77,12 +88,15 @@ type SearchDownloadFile =
   {
     path: string
     lines: SearchOutLine[]
+    truncated: Limit | null
   }
 
 type PkgCount =
   {
     n: number
     matches: number // in the packages summarised so far
+    truncated: boolean // whether any of them is truncated
+    search_limit: boolean // whether any of them is truncated by the limit of the search
   }
 
 type RenderJob =
@@ -163,8 +177,13 @@ function endpoint_path(endpoint: string): string {
   return current_path + slash + endpoint + '/';
 }
 
+// ?limits=N,M on the page is passed on to the backend, which stops searching a
+// file once it has more than N matches, and a package once it has more than M.
+// See Note [Search limits] in backend/Search.hs
 function rg_endpoint(q: string): string {
-  return endpoint_path('rg') + encodeURIComponent(q);
+  const limits = new URL(window.location.href).searchParams.get("limits");
+  const query = limits === null ? "" : "?limits=" + encodeURIComponent(limits);
+  return endpoint_path('rg') + encodeURIComponent(q) + query;
 }
 
 function viewfile_endpoint(filepath: string, line_number_str: string): string {
@@ -190,7 +209,7 @@ async function fetch_and_process(q: string, resource: string, result_map: PkgRes
   const controller = new AbortController();
   const response = await fetch(resource, { signal: controller.signal });
   check_response_status(response);
-  const pkg_count = { n: 0, matches: 0 }
+  const pkg_count = { n: 0, matches: 0, truncated: false, search_limit: false }
   const is_live = () => document.body.contains(results.element);
   const watched = new Map<Element, PkgResult>();
   const render_queue: RenderQueue =
@@ -275,6 +294,7 @@ function init_pkg(pkg_count: PkgCount, result_map: PkgResultMap, pkg_name: strin
         pending: 0,
         jobs: { jobs: [], head: 0 },
         summary: null,
+        truncated: null,
         visible: false
       };
     result_map[pkg_name] = pkg_result;
@@ -303,13 +323,24 @@ function process_search_out(j: SearchOut, pkg_count: PkgCount, result_map: PkgRe
   }
   if (j.type === "package") {
     const pkg = result_map[j.package];
-    pkg.summary = pluralise(j.matches, "match", "matches") + " in " + j.package;
+    pkg.truncated = j.truncated ?? null;
+    // The first package truncated by the limit of the search is the one in
+    // which it was reached; the rest only have their first match.
+    const past_search_limit = pkg_count.search_limit;
+    pkg.summary =
+      pkg.truncated === "file" ? "over " + pluralise(j.matches, "match", "matches") + " in " + j.package :
+      pkg.truncated === "package" ? "Interrupted: too many matches in a single package" :
+      pkg.truncated === "search" && !past_search_limit ? "Interrupted: search limit reached" :
+      pkg.truncated === "search" ? "Only the first match shown: search limit reached" :
+      pluralise(j.matches, "match", "matches") + " in " + j.package;
     update_pkg_status(pkg, results);
     pkg_count.matches += j.matches;
+    pkg_count.truncated ||= pkg.truncated !== null;
+    pkg_count.search_limit ||= pkg.truncated === "search";
     if (!results.failed) {
       results.status.textContent =
         "Search in progress... ("
-          + summary_message(pkg_count.matches, pkg_count.n)
+          + summary_message(pkg_count.matches, pkg_count.n, pkg_count.truncated)
           + " so far)";
     }
   }
@@ -322,7 +353,8 @@ function process_search_out(j: SearchOut, pkg_count: PkgCount, result_map: PkgRe
   if (j.type === "summary") {
     // Shown as soon as the backend is done, even if file contents are still
     // being rendered: all package labels are already there.
-    results.status.textContent = summary_message(j.matches, pkg_count.n);
+    const truncated = pkg_count.truncated || j.truncated !== undefined;
+    results.status.textContent = summary_message(j.matches, pkg_count.n, truncated);
   }
 }
 
@@ -334,11 +366,15 @@ function finish_backend(result_map: PkgResultMap, results: Results) {
 }
 
 function update_pkg_status(pkg: PkgResult, results: Results) {
+  const done = pkg.pending === 0 && pkg.summary !== null;
   pkg.status.textContent =
     pkg.pending > 0 ? "Processing..." :     // more of it in the render queue
     pkg.summary !== null ? pkg.summary :
     !results.backend_done ? "Loading..." :  // the backend may send more of it
     "Interrupted";  // the search ended before the backend summarised this package
+  // Only those that weren't searched to the end, not those with files cut short.
+  const interrupted = pkg.truncated === "package" || pkg.truncated === "search";
+  pkg.status.classList.toggle("interrupted", done && interrupted);
 }
 
 function render_file(pkg: PkgResult, pkg_name: string, path: string, lines: SearchOutLine[], results: Results) {
@@ -472,10 +508,12 @@ function process_line_parts(viewfile_href: string, line_parts: SearchOutLinePart
   return { element: fmt_line, is_match: is_match };
 }
 
-function summary_message(matches: number, pkg_count: number): string {
-  // e.g. "15 matches across 10 packages", "2 matches in 1 package"
+function summary_message(matches: number, pkg_count: number, truncated: boolean): string {
+  // e.g. "15 matches across 10 packages", "2 matches in 1 package",
+  // "over 150 matches across 3 packages" if the backend stopped searching some
   return (
-    pluralise(matches, "match", "matches")
+    (truncated ? "over " : "")
+      + pluralise(matches, "match", "matches")
       + (pkg_count === 1 ? " in " : " across ")
       + pluralise(pkg_count, "package", "packages")
     );
@@ -571,23 +609,25 @@ function instantiate_download_template(q: string, chunks: Uint8Array<ArrayBuffer
 // The backend sends the files of a package together, followed by the
 // package summary, so a single pass groups them.
 function group_search_out(q: string, response: string): SearchDownload {
-  const download: SearchDownload = { query: q, matches: 0, packages: [] };
+  const download: SearchDownload = { query: q, matches: 0, truncated: null, packages: [] };
   let pkg: SearchDownloadPkg | null = null;
   for (const line of response.split("\n")) {
     if (line.length === 0) continue;
     const j = <SearchOut>JSON.parse(line);
     if (j.type === "file") {
       if (pkg === null || pkg.name !== j.package) {
-        pkg = { name: j.package, matches: 0, files: [] };
+        pkg = { name: j.package, matches: 0, truncated: null, files: [] };
         download.packages.push(pkg);
       }
-      pkg.files.push({ path: j.path, lines: j.lines });
+      pkg.files.push({ path: j.path, lines: j.lines, truncated: j.truncated ?? null });
     }
     if (j.type === "package") {
       pkg!.matches = j.matches;
+      pkg!.truncated = j.truncated ?? null;
     }
     if (j.type === "summary") {
       download.matches = j.matches;
+      download.truncated = j.truncated ?? null;
     }
   }
   return download;
