@@ -579,6 +579,12 @@ hr {
     --margin-top: 0.5em;
   }
 
+  // Shortens the links next to Expand All and Collapse All, so that they all
+  // fit on one line.
+  .wide-only {
+    display: none;
+  }
+
   .results-footer {
     padding: 0.5em;
   }
