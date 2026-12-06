@@ -219,11 +219,6 @@ details > summary::-webkit-details-marker { display: none; }
   cursor: pointer;
 }
 
-.package > summary:hover {
-  background: $bright-color;
-  color: white;
-}
-
 .package[open] > summary {
   font-size: 1.5em;
   font-weight: bold;
@@ -231,11 +226,17 @@ details > summary::-webkit-details-marker { display: none; }
 
 .package > summary:focus {
   outline: inherit;
-}
-
-.package > summary:focus:not(:hover) {
   background: #333;
   color: white;
+}
+
+// After the focus style, so that hover wins over it. Touch screens set :hover
+// too, and would keep it after a tap or scroll, so it is styled only for mice.
+@media (hover: hover) {
+  .package > summary:hover {
+    background: $bright-color;
+    color: white;
+  }
 }
 
 #search-field {
