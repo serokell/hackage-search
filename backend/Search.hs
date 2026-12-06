@@ -137,6 +137,8 @@ corpusStats (Corpus corpus) =
 
 data SearchStep
   = SearchFile !Text !Int !Int  -- JSON-encoded result, its size in bytes, matches
+  | SearchPackage !Text         -- JSON-encoded package summary, see
+                                --   Note [Package summaries] in backend/core/src/lib.rs
   | SearchPending               -- See Note [Search budget] in backend/core/src/lib.rs
   | SearchDone
   | SearchError !Text
@@ -165,6 +167,7 @@ withSearch slots (Corpus corpus) search_pattern k =
               (file_json, size) <- read_out
               SearchFile file_json size . fromIntegral <$> peek p_matches
             2 -> return SearchPending
+            4 -> SearchPackage . fst <$> read_out
             _ -> SearchError . fst <$> read_out
     k next
   where
@@ -208,6 +211,7 @@ searchResults next = do
             SearchPending -> return (go sent total)
             SearchDone -> return (Yield (jsonEncodeSummary total) Stop)
             SearchError err -> return (Yield (jsonEncodeErr err) Stop)
+            SearchPackage summary_json -> return (Yield summary_json (go sent total))
             SearchFile file_json size matches -> do
               let sent' = sent + size
               elapsed' <- secondsSince start
