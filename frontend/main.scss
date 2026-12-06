@@ -273,6 +273,7 @@ details > summary::-webkit-details-marker { display: none; }
 .package > summary {
   padding: 5px;
   cursor: pointer;
+  user-select: none;
 }
 
 .package[open] > summary {
@@ -394,6 +395,7 @@ hr {
 }
 
 .controls button {
+  user-select: none;
   border-radius: 3px;
   border: 1px solid transparent;
   font-size: 0.8rem;
