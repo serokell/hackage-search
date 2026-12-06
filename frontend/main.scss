@@ -4,6 +4,7 @@ $light-background-color: #eee;
 $separator-color: #ccc;
 $mobile-breakpoint: 600px;
 $code-font-size: 0.875rem;
+$footer-fade-height: 1em;
 
 @font-face {
   font-family: 'Kenyan Coffee';
@@ -119,10 +120,73 @@ main {
   margin-bottom: 2em;
 }
 
-.results-status {
+// Sticks to the bottom of the viewport while the results are longer than
+// the screen, so the search status is always in view.
+.results-footer {
+  position: sticky;
+  bottom: 0px;
+  // See `.search` for why the z-index is needed.
+  z-index: 1;
+  background: white;
   text-align: center;
   color: $neutral-color;
   padding: 1em;
+  // Room for the fade below, so that it covers no results once the end
+  // of them is in view.
+  margin-top: $footer-fade-height;
+}
+
+// Fades out the results scrolling underneath, just above the footer.
+.results-footer::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 100%;
+  height: $footer-fade-height;
+  background: linear-gradient(rgba(255, 255, 255, 0), white);
+  pointer-events: none;
+}
+
+.results-download {
+  margin-top: 0.75em;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 0.5em 1em;
+}
+
+.results-download button, .results-download a {
+  white-space: nowrap;
+}
+
+.results-download button {
+  font: inherit;
+  padding: 0.4em 1em;
+  border-radius: 3px;
+  border: 1px solid $bright-color;
+  background: $bright-color;
+  color: white;
+  cursor: pointer;
+}
+
+.results-download button:hover {
+  background: white;
+  color: $bright-color;
+}
+
+.results-download button:focus-visible {
+  outline: 1px dotted $neutral-color;
+  outline-offset: 2px;
+}
+
+.results-download a, .results-download a:visited {
+  color: $neutral-color;
+}
+
+.results-download a:hover {
+  color: $bright-color;
 }
 
 .package-status {
@@ -353,6 +417,10 @@ hr {
 
   .package-status {
     margin-top: 0.5em;
+  }
+
+  .results-footer {
+    padding: 0.5em;
   }
 
   .line {
