@@ -49,8 +49,32 @@ type Results =
   {
     element: Element
     items: Element
+    footer: Element
     status: Element
     backend_done: boolean // the response has been read to the end
+    failed: boolean // the backend reported an error
+  }
+
+// The machine-readable result offered by the download button: the same data
+// as the response, grouped by package. See instantiate_download_template.
+type SearchDownload =
+  {
+    query: string
+    matches: number
+    packages: SearchDownloadPkg[]
+  }
+
+type SearchDownloadPkg =
+  {
+    name: string
+    matches: number
+    files: SearchDownloadFile[]
+  }
+
+type SearchDownloadFile =
+  {
+    path: string
+    lines: SearchOutLine[]
   }
 
 type PkgCount =
@@ -108,7 +132,7 @@ function run_search(q: string) {
   const results = instantiate_results_template();
   old_results.parentNode!.replaceChild(results.element, old_results);
   const resource = rg_endpoint(q);
-  fetch_and_process(resource, result_map, results).catch(
+  fetch_and_process(q, resource, result_map, results).catch(
     error => {
       const err = instantiate_error_template(error.toString());
       results.items.append(err);
@@ -145,7 +169,7 @@ function set_title(q: string) {
   document.title = "Hackage Search: " + q;
 }
 
-async function fetch_and_process(resource: string, result_map: PkgResultMap, results: Results) {
+async function fetch_and_process(q: string, resource: string, result_map: PkgResultMap, results: Results) {
   const controller = new AbortController();
   const response = await fetch(resource, { signal: controller.signal });
   check_response_status(response);
@@ -153,8 +177,12 @@ async function fetch_and_process(resource: string, result_map: PkgResultMap, res
   const is_live = () => document.body.contains(results.element);
   const render_queue: RenderQueue = { jobs: [], head: 0, closed: false, wake: null };
   const renderer = run_render_queue(render_queue, is_live);
+  // The response as received, kept for the download button. Raw UTF-8 takes
+  // less memory than the decoded lines or the parsed results.
+  const chunks: Uint8Array<ArrayBuffer>[] = [];
+  let complete = false;
   try {
-    for await (const line of read_lines(response.body!)) {
+    for await (const line of read_lines(response.body!, chunks)) {
       if (!is_live()) {
         console.log("Canceling query:", resource);
         controller.abort();
@@ -163,10 +191,14 @@ async function fetch_and_process(resource: string, result_map: PkgResultMap, res
       const j = <SearchOut>JSON.parse(line);
       process_search_out(j, pkg_count, result_map, results, render_queue);
     }
+    complete = is_live() && !results.failed;
   }
   finally {
     finish_backend(result_map, results);
     close_render_queue(render_queue);
+  }
+  if (complete) {
+    results.footer.append(instantiate_download_template(q, chunks));
   }
   await renderer;
 }
@@ -177,7 +209,7 @@ function check_response_status(response: Response): void {
   }
 }
 
-async function* read_lines(stream: ReadableStream<Uint8Array>): AsyncIterable<string> {
+async function* read_lines(stream: ReadableStream<Uint8Array<ArrayBuffer>>, chunks: Uint8Array<ArrayBuffer>[]): AsyncIterable<string> {
   const reader = stream.getReader();
   // Holds the incomplete last line of the stream so far. Each chunk is
   // decoded once; `stream: true` keeps multi-byte characters that straddle
@@ -186,6 +218,7 @@ async function* read_lines(stream: ReadableStream<Uint8Array>): AsyncIterable<st
   while (true) {
     const chunk = await reader.read();
     if (chunk.done) break;
+    chunks.push(chunk.value);
     const text = tail + utf8_decoder.decode(chunk.value, { stream: true });
     let start = 0;
     while (true) {
@@ -244,6 +277,7 @@ function process_search_out(j: SearchOut, pkg_count: PkgCount, result_map: PkgRe
     const err = instantiate_error_template(j.message);
     results.items.append(err);
     results.status.textContent = "Search failed";
+    results.failed = true;
   }
   if (j.type === "summary") {
     // Shown as soon as the backend is done, even if file contents are still
@@ -405,11 +439,55 @@ function instantiate_results_template(): Results {
     {
       element: results_element,
       items: results_element.querySelector(".results-items")!,
+      footer: results_element.querySelector(".results-footer")!,
       status: results_element.querySelector(".results-status")!,
-      backend_done: false
+      backend_done: false,
+      failed: false
     };
   results.element.id = "results";
   return results;
+}
+
+function instantiate_download_template(q: string, chunks: Uint8Array<ArrayBuffer>[]): Element {
+  const download = clone_template("download-template");
+  download.querySelector("button")!.addEventListener("click", async () => {
+    // Parsed again on demand rather than kept around after rendering.
+    const response = await new Blob(chunks).text();
+    const json = JSON.stringify(group_search_out(q, response));
+    const url = URL.createObjectURL(new Blob([json], { type: "application/json" }));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "hackage-search.json";
+    a.click();
+    // Revoking in the same task can cancel the download in some browsers.
+    setTimeout(() => URL.revokeObjectURL(url), 0);
+  });
+  return download;
+}
+
+// The backend sends the files of a package together, followed by the
+// package summary, so a single pass groups them.
+function group_search_out(q: string, response: string): SearchDownload {
+  const download: SearchDownload = { query: q, matches: 0, packages: [] };
+  let pkg: SearchDownloadPkg | null = null;
+  for (const line of response.split("\n")) {
+    if (line.length === 0) continue;
+    const j = <SearchOut>JSON.parse(line);
+    if (j.type === "file") {
+      if (pkg === null || pkg.name !== j.package) {
+        pkg = { name: j.package, matches: 0, files: [] };
+        download.packages.push(pkg);
+      }
+      pkg.files.push({ path: j.path, lines: j.lines });
+    }
+    if (j.type === "package") {
+      pkg!.matches = j.matches;
+    }
+    if (j.type === "summary") {
+      download.matches = j.matches;
+    }
+  }
+  return download;
 }
 
 function instantiate_pkg_template(pkg_name: string): HTMLDetailsElement {
