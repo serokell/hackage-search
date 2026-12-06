@@ -4,6 +4,19 @@ $light-background-color: #eee;
 $separator-color: #ccc;
 $mobile-breakpoint: 600px;
 $code-font-size: 0.875rem;
+// The white strip between the stuck status of a package and the rest of the
+// page.
+$package-gap: 1rem;
+
+// The stacking order of the sticky elements. Each of them needs a z-index to
+// stay above the results scrolling underneath it, which are not positioned.
+// They also overlap each other, e.g. as a package is pushed out of view or
+// on a short screen, and then the outer element is drawn over the inner one:
+// the page chrome over the package. Without distinct values, whichever comes
+// later in the document would be on top.
+$z-package: 2;          // the status of a package
+$z-results-footer: 3;
+$z-search: 4;
 
 @font-face {
   font-family: 'Kenyan Coffee';
@@ -116,8 +129,7 @@ main {
   flex-direction: column;
   position: sticky;
   top: 0px;
-  // Keeps the search bar above the results scrolling underneath it.
-  z-index: 1;
+  z-index: $z-search;
   background: white;
 }
 
@@ -145,8 +157,7 @@ main {
 .results-footer {
   position: sticky;
   bottom: 0px;
-  // See `.search` for why the z-index is needed.
-  z-index: 1;
+  z-index: $z-results-footer;
   background: $light-background-color;
   // Extends the background to the full width of the viewport. Unlike a wider
   // box, the shadow neither affects the layout nor makes the page scrollable.
@@ -202,11 +213,44 @@ main {
 .package-status {
   text-align: center;
   color: $neutral-color;
-  background: $light-background-color;
+  // Covers the square corners of the package border, see below.
+  background: white;
   // Same spacing as above the file name in `.result`, which also keeps it
   // away from the scrollbar of the result above.
   margin-top: 1em;
   padding: 0.5em;
+  // Sticks to the bottom of the viewport, above the results footer, while
+  // the package is expanded and longer than the screen.
+  position: sticky;
+  bottom: calc(var(--results-footer-height, 0px) + #{$package-gap});
+  z-index: $z-package;
+  // Lies over the side and bottom borders of the package, so that it can
+  // draw its own with rounded corners that close the package off while stuck.
+  margin-left: -1px;
+  margin-right: -1px;
+  margin-bottom: -1px;
+  // A white strip between the status and the results footer, so that the two
+  // do not run into each other while the status is stuck. It also covers the
+  // results and the side borders of the package scrolling underneath. Once
+  // the status is not stuck, it lies over the empty space below the package.
+  // A shadow extends the status down by its offset, the status being taller
+  // than that.
+  box-shadow: 0 $package-gap 0 white;
+}
+
+// The background and the borders of the status. The status itself is white
+// and square, so that the package border does not show past the rounded
+// corners. The z-index puts this behind the text of the status, but in front
+// of its white background, since the status forms a stacking context.
+.package-status::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: $light-background-color;
+  border: 1px solid $neutral-color;
+  border-top: none;
+  border-radius: 0 0 3px 3px;
 }
 
 details > summary { list-style-type: none; }
