@@ -5,6 +5,12 @@ $separator-color: #ccc;
 $dark-color: #333;
 $mobile-breakpoint: 600px;
 $code-font-size: 0.875rem;
+// Explicit rather than `normal`, which depends on the font, so that the
+// height of a file can be estimated from its number of lines (see `.result`).
+$code-line-height: 1rem;
+$line-number-padding: 3px;
+$file-name-font-size: 1.17rem;  // the default of `h3`, written out
+$file-name-line-height: 1.25;
 // The white strips between the stuck name and status of a package and the
 // rest of the page.
 $package-gap: 1rem;
@@ -397,7 +403,7 @@ details > summary::-webkit-details-marker { display: none; }
   font-family: monospace;
   background: $light-background-color;
   color: $neutral-color;
-  padding: 3px;
+  padding: $line-number-padding;
   text-align: right;
 }
 
@@ -408,6 +414,7 @@ details > summary::-webkit-details-marker { display: none; }
 
 .result-code {
   border-collapse: collapse;
+  line-height: $code-line-height;
 }
 
 h3 {
@@ -421,7 +428,9 @@ h3 {
   top: calc(var(--search-height, 0px) + #{$package-gap} + #{$open-package-name-height});
   z-index: $z-file-name;
   background: white;
-  padding: 0.5em 0;
+  font-size: $file-name-font-size;
+  line-height: $file-name-line-height;
+  padding: var(--result-spacing) 0;
   border-bottom: 1px solid $separator-color;
 }
 
@@ -433,14 +442,28 @@ hr {
 }
 
 .result {
-  padding: 0.5em 1em 1em;
+  --result-spacing: 0.5rem;
+  padding: var(--result-spacing) calc(2 * var(--result-spacing)) calc(2 * var(--result-spacing));
+  // Skips the layout and painting of files out of view, which makes Expand
+  // All fast. Until a file has been laid out once, its height is estimated
+  // from the number of lines and omissions, which `render_file` sets: the
+  // padding of the file, the file name and the space below it, then a row per
+  // line, as high as its line number, and per omission, the margins and the
+  // border of the bar and the padding of its cell. A horizontal scrollbar is
+  // not accounted for. Once it has been laid out, `auto` keeps its height.
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto calc(
+    6 * var(--result-spacing) + #{$file-name-font-size * $file-name-line-height} + 1px
+    + var(--lines, 0) * (#{$code-line-height} + #{2 * $line-number-padding})
+    + var(--omissions, 0) * (1rem + 3px)
+  );
 }
 
 // Scrolls long lines horizontally. Not done by `.result` itself, since
 // a scroll container would keep the file name from sticking.
 .result-scroll {
   overflow-x: auto;
-  padding-top: 0.5em;
+  padding-top: var(--result-spacing);
 }
 
 .omission-bar {
@@ -549,15 +572,7 @@ hr {
   }
 
   .result {
-    padding: 0.25em 0.5em 0.5em;
-  }
-
-  .result > h3 {
-    padding: 0.25em 0;
-  }
-
-  .result-scroll {
-    padding-top: 0.25em;
+    --result-spacing: 0.25rem;
   }
 
   .package-status {

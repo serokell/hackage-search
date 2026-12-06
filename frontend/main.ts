@@ -341,10 +341,17 @@ function render_file(pkg: PkgResult, pkg_name: string, path: string, lines: Sear
   const result_code = result.querySelector(".result-code")!;
   const filepath = pkg_name + '/' + path;
   let last_line_number = null;
+  let omissions = 0;
   for (const result_line of lines) {
-    append_line_of_code(filepath, result_line, result_code, last_line_number);
+    if (append_line_of_code(filepath, result_line, result_code, last_line_number)) {
+      omissions++;
+    }
     last_line_number = result_line.number;
   }
+  // For the estimated height of the file while it is out of view, see `.result`.
+  const style = (result as HTMLElement).style;
+  style.setProperty("--lines", lines.length.toString());
+  style.setProperty("--omissions", omissions.toString());
   pkg.status.before(result);
   pkg.pending--;
   update_pkg_status(pkg, results);
@@ -500,7 +507,8 @@ type Result =
     last_line_number: number | null;
   }
 
-function append_line_of_code(filepath: string, result_line: SearchOutLine, result_code: Element, last_line_number: number | null) {
+// Returns whether an omission bar was added before the line.
+function append_line_of_code(filepath: string, result_line: SearchOutLine, result_code: Element, last_line_number: number | null): boolean {
   const line_of_code = instantiate_line_of_code_template(filepath, result_line);
   const continuous = last_line_number === null || last_line_number === result_line.number - 1;
   if (!continuous) {
@@ -508,6 +516,7 @@ function append_line_of_code(filepath: string, result_line: SearchOutLine, resul
     result_code.append(omission);
   }
   result_code.append(line_of_code);
+  return !continuous;
 }
 
 function instantiate_error_template(message: string): Element {
