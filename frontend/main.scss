@@ -94,9 +94,7 @@ main {
   flex-direction: column;
   position: sticky;
   top: 0px;
-  // Results fade in with an opacity animation, which gives them their own
-  // stacking context; without an explicit z-index they would paint over
-  // the search bar while scrolling.
+  // Keeps the search bar above the results scrolling underneath it.
   z-index: 1;
   background: white;
 }
@@ -296,15 +294,6 @@ hr {
 .result {
   padding: 1em;
   overflow-x: auto;
-}
-
-.package, .result {
-  animation: fadein 0.5s;
-}
-
-@keyframes fadein {
-  from { opacity: 0 }
-  to   { opacity: 1 }
 }
 
 .omission-bar {
