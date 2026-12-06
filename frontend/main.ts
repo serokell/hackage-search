@@ -82,6 +82,7 @@ type SearchDownloadFile =
 type PkgCount =
   {
     n: number
+    matches: number // in the packages summarised so far
   }
 
 type RenderJob =
@@ -189,7 +190,7 @@ async function fetch_and_process(q: string, resource: string, result_map: PkgRes
   const controller = new AbortController();
   const response = await fetch(resource, { signal: controller.signal });
   check_response_status(response);
-  const pkg_count = { n: 0 }
+  const pkg_count = { n: 0, matches: 0 }
   const is_live = () => document.body.contains(results.element);
   const watched = new Map<Element, PkgResult>();
   const render_queue: RenderQueue =
@@ -304,6 +305,13 @@ function process_search_out(j: SearchOut, pkg_count: PkgCount, result_map: PkgRe
     const pkg = result_map[j.package];
     pkg.summary = pluralise(j.matches, "match", "matches") + " in " + j.package;
     update_pkg_status(pkg, results);
+    pkg_count.matches += j.matches;
+    if (!results.failed) {
+      results.status.textContent =
+        "Search in progress... ("
+          + summary_message(pkg_count.matches, pkg_count.n)
+          + " so far)";
+    }
   }
   if (j.type === "error") {
     const err = instantiate_error_template(j.message);
@@ -314,10 +322,7 @@ function process_search_out(j: SearchOut, pkg_count: PkgCount, result_map: PkgRe
   if (j.type === "summary") {
     // Shown as soon as the backend is done, even if file contents are still
     // being rendered: all package labels are already there.
-    results.status.textContent =
-      "Search completed ("
-        + summary_message(j.matches, pkg_count.n)
-        + ")";
+    results.status.textContent = summary_message(j.matches, pkg_count.n);
   }
 }
 
