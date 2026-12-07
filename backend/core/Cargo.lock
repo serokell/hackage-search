@@ -140,6 +140,7 @@ dependencies = [
  "grep-searcher",
  "lru",
  "rayon",
+ "regex-syntax",
  "serde_json",
 ]
 

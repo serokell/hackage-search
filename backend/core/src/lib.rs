@@ -363,6 +363,7 @@ pub struct Search {
 
 fn build_matcher(pattern: &str) -> Result<RegexMatcher, String> {
     no_panic("compiling a regex", Err("internal error".to_owned()), || {
+        check_syntax(pattern)?;
         RegexMatcherBuilder::new()
             .line_terminator(Some(b'\n'))
             .ban_byte(Some(0))
@@ -374,6 +375,22 @@ fn build_matcher(pattern: &str) -> Result<RegexMatcher, String> {
             .build(pattern)
             .map_err(|e| e.to_string())
     })
+}
+
+// grep-regex parses `(?:PATTERN)` rather than the pattern, which accepts a
+// pattern that closes the wrapper and opens a group, as in `a)(b`, and shows
+// the wrapper in its error messages. So the pattern is parsed on its own first,
+// as grep-regex parses it, but with one level less of its nest limit (250),
+// which the wrapper takes up.
+fn check_syntax(pattern: &str) -> Result<(), String> {
+    regex_syntax::ast::parse::ParserBuilder::new()
+        .nest_limit(249)
+        .octal(false)
+        .ignore_whitespace(false)
+        .build()
+        .parse(pattern)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 // Equivalent to the relevant subset of `rg --context 2 --json`.
@@ -932,6 +949,17 @@ mod tests {
         let mut sink = FileSink { matcher: &matcher, lines: Vec::new(), matched_lines: 0, matches: 0, limit: u64::MAX };
         sink.push_line(Some(1), line.as_bytes(), true).unwrap();
         String::from_utf8(sink.lines).unwrap()
+    }
+
+    #[test]
+    fn parsed_without_the_wrapper() {
+        // Not `(?:a)(b)`, see check_syntax.
+        let e = build_matcher("a)(b").err().unwrap();
+        assert!(e.contains("a)(b") && !e.contains("(?:"), "{e}");
+        let nested = |n| "(".repeat(n) + &")".repeat(n);
+        assert!(build_matcher(&nested(249)).is_ok());
+        let e = build_matcher(&nested(250)).err().unwrap();
+        assert!(!e.contains("(?:"), "{e}");
     }
 
     #[test]
