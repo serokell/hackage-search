@@ -43,6 +43,13 @@ let
     pkgs.sass
   ];
 
+  # For the WebAssembly build of frontend/highlight. The Rust toolchain of
+  # nixpkgs has the standard library for wasm32 but not its linker.
+  highlightInputs = [
+    pkgs.lld
+    pkgs.binaryen
+  ];
+
   shellInputs = [
     pkgs.haskellPackages.html-validator-cli
     pkgs.ghcid
@@ -129,6 +136,41 @@ rec {
       done
     '';
 
+  # Syntax highlighting of the search field, loaded by the front end. Its
+  # parser must be the backend's, see Note [Parser setup] in
+  # frontend/highlight/src/lib.rs
+  highlight =
+    let
+      regex-syntax = lockFile:
+        (pkgs.lib.findFirst (p: p.name == "regex-syntax") null
+          (builtins.fromTOML (builtins.readFile lockFile)).package).version;
+      frontend-version = regex-syntax ./frontend/highlight/Cargo.lock;
+      backend-version = regex-syntax ./backend/core/Cargo.lock;
+    in
+    assert pkgs.lib.assertMsg (frontend-version == backend-version)
+      "regex-syntax ${frontend-version} in frontend/highlight differs from ${backend-version} in backend/core";
+    pkgs.rustPlatform.buildRustPackage {
+      pname = "regex-highlight";
+      version = "0.1.0";
+      src = ./frontend/highlight;
+      cargoLock.lockFile = ./frontend/highlight/Cargo.lock;
+      nativeBuildInputs = highlightInputs;
+      # The tests are run natively by the default check phase.
+      buildPhase = ''
+        runHook preBuild
+        cargo build --release --frozen --target wasm32-unknown-unknown
+        runHook postBuild
+      '';
+      installPhase = ''
+        runHook preInstall
+        mkdir -p "$out"
+        wasm-opt -Oz \
+          target/wasm32-unknown-unknown/release/regex_highlight.wasm \
+          -o "$out/regex-highlight.wasm"
+        runHook postInstall
+      '';
+    };
+
   frontend =
     pkgs.stdenv.mkDerivation rec {
       name = "hackage-search-frontend";
@@ -140,6 +182,7 @@ rec {
           --out "$out/html/index.html" \
           --rev "${rev}"
         cp "$src/favicon.svg" "$out/html/favicon.svg"
+        cp "${highlight}/regex-highlight.wasm" "$out/html/regex-highlight.wasm"
         mkdir -p "$out/fonts"
         cp -r "$src/assets/fonts" "$out/"
       '';
@@ -147,5 +190,5 @@ rec {
       inherit LOCALE_ARCHIVE;
     };
 
-  shellExtraInputs = backendInputs ++ frontendInputs ++ shellInputs;
+  shellExtraInputs = backendInputs ++ frontendInputs ++ highlightInputs ++ shellInputs;
 }
