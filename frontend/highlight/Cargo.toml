@@ -1,0 +1,20 @@
+[package]
+name = "regex-highlight"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# The same version as in backend/core/Cargo.lock (via grep-regex), so that
+# patterns are parsed exactly as the backend parses them. Without the Unicode
+# tables, which only the translation to HIR needs, and which are most of the
+# size of the crate.
+regex-syntax = { version = "=0.8.12", default-features = false, features = ["std"] }
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"

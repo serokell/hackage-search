@@ -2,6 +2,9 @@
 
 const utf8_decoder = new TextDecoder("utf-8");
 
+// That of the page without a search.
+const page_title = document.title;
+
 // A file, a package, or the whole search is truncated if it has more matches
 // than it shows, because of a match limit, the widest that cut short any file
 // in it. See Note [Match limits] in backend/core/src/lib.rs
@@ -121,18 +124,24 @@ type RenderQueue =
   }
 
 window.onload = function () {
-  const search_field = <HTMLInputElement>document.getElementById("search-field");
-  search_field.onkeydown =
-    event => {
-      if(event.key === "Enter") {
-        set_search_q(search_field.value);
-        run_search(search_field.value);
-      }
-    };
+  const search_field = document.getElementById("search-field")!;
+  const parser = load_parser();
+  render_cheatsheet(parser);
+  const search_for = (q: string) => {
+    set_search_q(q);
+    run_search(q);
+  };
+  const editor = setup_pattern_editor(search_field, parser, () => search_for(editor.value()));
+  setup_examples(q => {
+    editor.focus();
+    editor.set_value(q);
+    search_for(q);
+  });
+  editor.focus();
   const search_q = get_search_q();
-  if (search_q != null) {
-    search_field.value = search_q;
-    run_search(search_q);
+  if (search_q !== null) {
+    editor.set_value(search_q);
+    search_for(search_q);
   }
   // The package and file names in the results stick below the search bar,
   // whose height changes, e.g. when the controls wrap on a narrow screen.
@@ -156,10 +165,489 @@ function set_details_open (open_value: boolean) {
   }
 }
 
+// The CSS classes of tokens and nodes, by kind. See `kind` in
+// highlight/src/lib.rs
+const TOKEN_CLASSES: Record<number, string> = {
+  0: "re-literal", // LITERAL
+  1: "re-escape", // ESCAPE
+  2: "re-class-perl", // CLASS_PERL
+  3: "re-class-unicode", // CLASS_UNICODE
+  4: "re-class-bracket", // CLASS_BRACKET
+  5: "re-class-range", // CLASS_RANGE
+  6: "re-class-op", // CLASS_OP
+  7: "re-group-punct", // GROUP
+  8: "re-group-name", // GROUP_NAME
+  9: "re-flags", // FLAGS
+  10: "re-alternation", // ALTERNATION
+  11: "re-quantifier", // REPETITION
+  12: "re-anchor", // ANCHOR
+  13: "re-dot", // DOT
+  14: "re-comment", // COMMENT
+  15: "re-escape-mark", // ESCAPE_MARK
+};
+const NODE_CLASSES: Record<number, string> = {
+  0: "re-group", // NODE_GROUP
+  1: "re-class", // NODE_CLASS
+  2: "re-repetition", // NODE_REPETITION
+};
+// Those drawn as boxes, which nest.
+const BOX_SELECTOR = ".re-group, .re-class";
+
+// The exports of highlight/src/lib.rs, see its `wasm` module.
+type ParserExports =
+  {
+    memory: WebAssembly.Memory
+    input: (len: number) => number
+    highlight: () => number
+    output: () => number
+  }
+
+// Offsets are in UTF-16 code units, as strings are indexed.
+type TextRange = { start: number, end: number }
+
+// See `Token`, `Node` and `Highlighting` in highlight/src/lib.rs
+type PatternToken = { start: number, end: number, kind: number }
+type PatternNode = { start: number, end: number, kind: number, unclosed: boolean }
+type PatternTree = { tokens: PatternToken[], nodes: PatternNode[] }
+// Returns null if the parser fails, and the pattern is then shown as plain text.
+type PatternParser = (pattern: string) => PatternTree | null
+
+async function load_parser(): Promise<PatternParser> {
+  // The responses of the server can be cached indefinitely (they have no
+  // validators but a Last-Modified of 1970), so the module is loaded by the
+  // revision of the page, to always match it.
+  const rev = document.getElementById("rev")?.textContent ?? "";
+  const response = await fetch(page_relative_path("regex-highlight.wasm") + "?rev=" + encodeURIComponent(rev));
+  check_response_status(response);
+  const { module, instance } = await WebAssembly.instantiate(await response.arrayBuffer());
+  let wasm = <ParserExports><unknown>instance.exports;
+  const encoder = new TextEncoder();
+  const parse = (pattern: string): PatternTree => {
+    const bytes = encoder.encode(pattern);
+    // A call can grow the memory, which detaches the previous buffer, so
+    // `memory.buffer` is only read after the calls that it depends on.
+    const input = wasm.input(bytes.length);
+    new Uint8Array(wasm.memory.buffer, input, bytes.length).set(bytes);
+    const len = wasm.highlight();
+    const output = wasm.output();
+    // Read before the next call, which reuses the memory. The layout is
+    // that of the `wasm` module.
+    const out = new Uint32Array(wasm.memory.buffer, output, len);
+    const tokens: PatternToken[] = [];
+    const nodes: PatternNode[] = [];
+    let i = 2;
+    for (let k = 0; k < out[0]; k++, i += 3) {
+      tokens.push({ start: out[i], end: out[i + 1], kind: out[i + 2] });
+    }
+    for (let k = 0; k < out[1]; k++, i += 4) {
+      nodes.push({ start: out[i], end: out[i + 1], kind: out[i + 2], unclosed: out[i + 3] !== 0 });
+    }
+    return { tokens: tokens, nodes: nodes };
+  };
+  // A panic in the module traps, and leaves the instance unusable: the
+  // pattern is shown as plain text, and the next one with a new instance.
+  return pattern => {
+    try {
+      return parse(pattern);
+    }
+    catch (e) {
+      console.warn("Pattern parser failed:", e);
+      wasm = <ParserExports><unknown>new WebAssembly.Instance(module).exports;
+      return null;
+    }
+  };
+}
+
+type PatternEditor =
+  {
+    value: () => string
+    set_value: (value: string) => void
+    focus: () => void
+  }
+
+type HistoryEntry = { value: string, selection: TextRange, input_type: string, time: number }
+
+/* Note [Pattern editor]
+------------------------
+
+The search field is an element with contenteditable="plaintext-only" that
+shows the structure of the pattern in it: groups and classes as boxes,
+quantifiers as superscripts, and so on, from the syntax tree built by the
+parser of the backend (see highlight/src/lib.rs).
+
+The pattern is the text of the element, and nothing else is: so a position
+in the pattern is a position in the text, and the browser does the editing.
+After each change, the text is read back, parsed, and rendered anew, and the
+selection restored by its offsets. See get_text_range and set_text_range.
+
+Since the elements are replaced on every change, the browser's own undo
+history doesn't work, and the editor keeps its own.
+
+Until the parser is loaded, or if it fails to load, the pattern is shown as
+plain text. In browsers without contenteditable="plaintext-only", where a
+paste or a drop could bring formatting into the element, the search field is a
+plain text input instead, see setup_plain_field.
+
+*/
+
+function setup_pattern_editor(element: HTMLElement, load: Promise<PatternParser>, on_enter: () => void): PatternEditor {
+  if (!supports_plaintext_only()) return setup_plain_field(element, on_enter);
+  let parser: PatternParser | null = null;
+  let value = "";
+  const history = { entries: <HistoryEntry[]>[], index: -1 };
+
+  const render = (selection: TextRange | null) => {
+    render_pattern(element, value, parser === null ? null : parser(value));
+    if (selection !== null && document.activeElement === element) {
+      set_text_range(element, selection);
+    }
+    mark_active(element);
+  };
+
+  const record = (input_type: string, selection: TextRange) => {
+    const time = Date.now();
+    const top = history.entries[history.index];
+    // E.g. a paste of only a line break, which is removed.
+    if (top !== undefined && top.value === value) return;
+    history.entries.length = history.index + 1;
+    // Typing in a row, each character after the previous one, is undone at
+    // once.
+    const continues = top !== undefined
+      && input_type === "insertText" && top.input_type === "insertText"
+      && selection.start - (value.length - top.value.length) === top.selection.end
+      && time - top.time < 1000;
+    const entry = { value: value, selection: selection, input_type: input_type, time: time };
+    if (continues) {
+      history.entries[history.index] = entry;
+    }
+    else {
+      history.entries.push(entry);
+      history.index++;
+    }
+  };
+
+  const restore = (index: number) => {
+    if (index < 0 || index >= history.entries.length) return;
+    history.index = index;
+    const entry = history.entries[index];
+    value = entry.value;
+    render(entry.selection);
+  };
+
+  // The browser has changed the text: read it back.
+  const commit = (input_type: string) => {
+    const text = element.textContent ?? "";
+    const selection = get_text_range(element) ?? { start: text.length, end: text.length };
+    value = strip_line_breaks(text);
+    const kept = {
+      start: strip_line_breaks(text.substring(0, selection.start)).length,
+      end: strip_line_breaks(text.substring(0, selection.end)).length
+    };
+    record(input_type, kept);
+    render(kept);
+  };
+
+  element.addEventListener("beforeinput", event => {
+    switch (event.inputType) {
+      case "insertParagraph":
+      case "insertLineBreak":
+        // From virtual keyboards; Enter on a physical one is handled below.
+        event.preventDefault();
+        on_enter();
+        break;
+      case "historyUndo":
+        event.preventDefault();
+        restore(history.index - 1);
+        break;
+      case "historyRedo":
+        event.preventDefault();
+        restore(history.index + 1);
+        break;
+    }
+  });
+  element.addEventListener("input", event => {
+    // Rendering during a composition would interrupt it.
+    if (!(<InputEvent>event).isComposing) commit((<InputEvent>event).inputType);
+  });
+  element.addEventListener("compositionend", () => commit("insertCompositionText"));
+  element.addEventListener("keydown", event => {
+    const mod = event.ctrlKey || event.metaKey;
+    const key = event.key.toLowerCase();
+    if (event.key === "Enter" && !event.isComposing) {
+      event.preventDefault();
+      on_enter();
+    }
+    else if (mod && !event.altKey && key === "z") {
+      event.preventDefault();
+      restore(history.index + (event.shiftKey ? 1 : -1));
+    }
+    else if (mod && !event.altKey && key === "y") {
+      event.preventDefault();
+      restore(history.index + 1);
+    }
+  });
+  document.addEventListener("selectionchange", () => mark_active(element));
+
+  load.then(p => {
+    parser = p;
+    render(get_text_range(element));
+  }).catch(e => console.warn("Pattern parser unavailable:", e));
+
+  return {
+    value: () => value,
+    set_value: (new_value: string) => {
+      value = strip_line_breaks(new_value);
+      const end = { start: value.length, end: value.length };
+      history.entries = [];
+      history.index = -1;
+      record("", end);
+      render(end);
+    },
+    focus: () => element.focus()
+  };
+}
+
+// The search is line by line, so line breaks, which can come from a paste or a
+// drop, can't match. They are removed.
+function strip_line_breaks(s: string): string {
+  return s.replace(/[\r\n]/g, "");
+}
+
+function supports_plaintext_only(): boolean {
+  const element = document.createElement("div");
+  try {
+    element.contentEditable = "plaintext-only";
+  }
+  catch (e) {
+    return false; // an invalid value
+  }
+  return element.contentEditable === "plaintext-only";
+}
+
+// Replaces the element of the search field with a plain text input, without
+// the structure of the pattern. See Note [Pattern editor]
+function setup_plain_field(element: HTMLElement, on_enter: () => void): PatternEditor {
+  const input = document.createElement("input");
+  input.type = "text";
+  input.id = element.id;
+  for (const name of ["aria-label", "spellcheck", "autocapitalize", "autocorrect", "translate"]) {
+    input.setAttribute(name, element.getAttribute(name) ?? "");
+  }
+  element.replaceWith(input);
+  input.addEventListener("keydown", event => {
+    if (event.key === "Enter" && !event.isComposing) on_enter();
+  });
+  return {
+    value: () => input.value,
+    set_value: (new_value: string) => { input.value = new_value; },
+    focus: () => input.focus()
+  };
+}
+
+// Renders the patterns of the cheatsheet and of the examples as the search
+// field renders patterns.
+function render_cheatsheet(load: Promise<PatternParser>) {
+  load.then(parser => {
+    for (const example of Array.from(document.querySelectorAll<HTMLElement>(".cheatsheet code, .examples code"))) {
+      const pattern = example.textContent ?? "";
+      render_pattern(example, pattern, parser(pattern));
+    }
+  }).catch(() => {}); // reported by the search field
+}
+
+// The examples, shown without a search, are searched for when clicked. They
+// are links too, e.g. to be opened in a new tab.
+function setup_examples(search: (q: string) => void) {
+  for (const link of Array.from(document.querySelectorAll<HTMLAnchorElement>(".examples a"))) {
+    const q = link.querySelector("code")!.textContent ?? "";
+    // With the other parameters of the page, such as ?limits=
+    const url = new URL(window.location.href);
+    url.searchParams.set("q", q);
+    link.href = url.toString();
+    link.addEventListener("click", event => {
+      if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      search(q);
+    });
+  }
+}
+
+// Renders the pattern as nested elements, from its tree if it was parsed, as
+// plain text otherwise. All of the pattern is in text nodes, and nothing else
+// is, see Note [Pattern editor].
+function render_pattern(root: HTMLElement, pattern: string, tree: PatternTree | null) {
+  if (tree === null) {
+    root.replaceChildren(pattern);
+    return;
+  }
+  const { tokens, nodes } = tree;
+  const fragment = document.createDocumentFragment();
+  const stack: { element: ParentNode, end: number }[] = [{ element: fragment, end: pattern.length }];
+  const top = () => stack[stack.length - 1];
+  let pos = 0;
+  // Appends the text up to `end` to the innermost open node.
+  const text = (end: number, cls: string | null) => {
+    if (end <= pos) return;
+    let parent: ParentNode = top().element;
+    if (cls !== null) {
+      const span = document.createElement("span");
+      span.className = cls;
+      parent.append(span);
+      parent = span;
+    }
+    append_pattern_text(parent, pattern, pos, end);
+    pos = end;
+  };
+  const close_until = (offset: number) => {
+    while (stack.length > 1 && top().end <= offset) {
+      text(top().end, null);
+      stack.pop();
+    }
+  };
+  // Tokens and nodes are sorted; a node comes before the tokens in it.
+  let t = 0;
+  let n = 0;
+  while (t < tokens.length || n < nodes.length) {
+    const node_next = n < nodes.length && (t >= tokens.length || nodes[n].start <= tokens[t].start);
+    const start = node_next ? nodes[n].start : tokens[t].start;
+    close_until(start);
+    text(start, null);
+    if (node_next) {
+      const span = document.createElement("span");
+      span.className = NODE_CLASSES[nodes[n].kind];
+      if (nodes[n].unclosed) span.classList.add("re-unclosed");
+      top().element.append(span);
+      stack.push({ element: span, end: nodes[n].end });
+      n++;
+    }
+    else {
+      text(tokens[t].end, TOKEN_CLASSES[tokens[t].kind]);
+      t++;
+    }
+  }
+  close_until(pattern.length);
+  text(pattern.length, null);
+  root.replaceChildren(fragment);
+  root.style.setProperty("--levels", nest_levels(root).toString());
+}
+
+// The backslash of an escape sequence is dimmed.
+function append_pattern_text(parent: ParentNode, pattern: string, start: number, end: number) {
+  if (pattern[start] === "\\" && end - start > 1) {
+    const span = document.createElement("span");
+    span.className = "re-backslash";
+    span.textContent = "\\";
+    parent.append(span);
+    start++;
+  }
+  parent.append(pattern.substring(start, end));
+}
+
+// Sets --level of each box to the number of boxes nested in it, itself
+// included, so that the outer ones are drawn larger, and returns the largest.
+function nest_levels(element: Element): number {
+  let inner = 0;
+  for (const child of Array.from(element.children)) inner = Math.max(inner, nest_levels(child));
+  if (!element.matches(BOX_SELECTOR)) return inner;
+  (<HTMLElement>element).style.setProperty("--level", (inner + 1).toString());
+  return inner + 1;
+}
+
+// Marks what the caret is in: the innermost box, whose parentheses or
+// brackets match, and a quantifier, whose repetition shows what it repeats.
+function mark_active(root: HTMLElement) {
+  for (const element of Array.from(root.querySelectorAll(".re-active, .re-targeted"))) {
+    element.classList.remove("re-active", "re-targeted");
+  }
+  const selection = document.getSelection();
+  if (selection === null || selection.rangeCount === 0 || document.activeElement !== root) return;
+  const node = selection.getRangeAt(0).startContainer;
+  const element = node instanceof Element ? node : node.parentElement;
+  const box = element?.closest(BOX_SELECTOR);
+  if (box && root.contains(box)) box.classList.add("re-active");
+  const quantifier = element?.closest(".re-quantifier");
+  if (quantifier && root.contains(quantifier)) quantifier.parentElement!.classList.add("re-targeted");
+}
+
+// The selection as offsets into the text of the element.
+function get_text_range(root: Node): TextRange | null {
+  const selection = document.getSelection();
+  if (selection === null || selection.rangeCount === 0) return null;
+  const range = selection.getRangeAt(0);
+  if (!root.contains(range.startContainer) || !root.contains(range.endContainer)) return null;
+  return {
+    start: text_offset(root, range.startContainer, range.startOffset),
+    end: text_offset(root, range.endContainer, range.endOffset)
+  };
+}
+
+function text_offset(root: Node, node: Node, offset: number): number {
+  const range = document.createRange();
+  range.selectNodeContents(root);
+  range.setEnd(node, offset);
+  return range.toString().length;
+}
+
+function set_text_range(root: Node, text_range: TextRange) {
+  const [start_node, start_offset] = dom_position(root, text_range.start);
+  const [end_node, end_offset] = dom_position(root, text_range.end);
+  const range = document.createRange();
+  range.setStart(start_node, start_offset);
+  range.setEnd(end_node, end_offset);
+  const selection = document.getSelection()!;
+  selection.removeAllRanges();
+  selection.addRange(range);
+}
+
+// An offset between two text nodes is at the end of the first or the start of
+// the second; of the two, the one in fewer elements, so that the caret is
+// outside of a box rather than inside it, after `(a)` for example.
+function dom_position(root: Node, offset: number): [Node, number] {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  let pos = 0;
+  let node: Node | null;
+  while ((node = walker.nextNode()) !== null) {
+    const len = (<Text>node).length;
+    if (pos + len < offset) {
+      pos += len;
+      continue;
+    }
+    if (pos + len === offset) {
+      const next = walker.nextNode();
+      if (next !== null && depth(root, next) < depth(root, node)) return [next, 0];
+    }
+    return [node, offset - pos];
+  }
+  return [root, root.childNodes.length];
+}
+
+function depth(root: Node, node: Node): number {
+  let d = 0;
+  for (let n: Node | null = node; n !== null && n !== root; n = n.parentNode) d++;
+  return d;
+}
+
+// The empty pattern is no search: the page is as without ?q.
+function is_no_search(q: string): boolean {
+  return q === "";
+}
+
+function is_search(q: string): boolean {
+  return !is_no_search(q);
+}
+
 function run_search(q: string) {
+  document.getElementById("examples")!.hidden = is_search(q);
+  const old_results = document.getElementById("results")!;
+  if (is_no_search(q)) {
+    document.title = page_title;
+    const empty = document.createElement("div");
+    empty.id = "results";
+    old_results.replaceWith(empty);
+    return;
+  }
   set_title(q);
   const result_map: PkgResultMap = {}
-  const old_results = document.getElementById("results")!;
   const results = instantiate_results_template();
   old_results.parentNode!.replaceChild(results.element, old_results);
   const resource = rg_endpoint(q);
@@ -172,9 +660,13 @@ function run_search(q: string) {
 }
 
 function endpoint_path(endpoint: string): string {
+  return page_relative_path(endpoint) + '/';
+}
+
+function page_relative_path(name: string): string {
   const current_path = window.location.pathname;
   const slash = current_path.substr(-1) == '/' ? '' : '/';
-  return current_path + slash + endpoint + '/';
+  return current_path + slash + name;
 }
 
 // ?limits=N,M on the page is passed on to the backend, which stops searching a
@@ -197,7 +689,12 @@ function get_search_q(): (string | null) {
 
 function set_search_q(q: string) {
   const new_url = new URL(window.location.href);
-  new_url.searchParams.set("q", q);
+  if (is_no_search(q)) {
+    new_url.searchParams.delete("q");
+  }
+  else {
+    new_url.searchParams.set("q", q);
+  }
   history.replaceState(null, "", new_url.toString());
 }
 

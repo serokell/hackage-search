@@ -14,6 +14,8 @@ $file-name-line-height: 1.25;
 // The white strips between the stuck name and status of a package and the
 // rest of the page.
 $package-gap: 1rem;
+// The padding of a box in the search field, per box nested in it.
+$re-box-padding: 0.12em;
 $package-status-line-height: 1.25;
 $package-status-padding: 0.5rem;
 // Fixed by keeping the status on one line, so that the package name can stop
@@ -182,9 +184,212 @@ main {
   box-sizing: border-box;
 }
 
-.search, .results {
+.search, .cheatsheet, .examples, .results {
   width: 80%;
   max-width: 800px;
+}
+
+// Below the search bar, but not sticky like it, so it scrolls away under it.
+.cheatsheet {
+  font-size: 0.875rem;
+  color: #555;
+  container-type: inline-size; // for the layout of its groups
+}
+
+// Below the cheatsheet, a list of searches to click, each a card.
+.examples {
+  margin-bottom: 2em;
+}
+
+.examples h2 {
+  margin: 0 0 0.75rem;
+  // As far in as the contents of the search bar, past its border and padding.
+  padding: 0 11px;
+  font-size: 1rem;
+  color: $dark-color;
+}
+
+// As many columns as fit the longest example.
+.examples ul {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 22rem), 1fr));
+  gap: 0.5rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.examples a {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  column-gap: 1rem;
+  border: 1px solid $separator-color;
+  border-radius: 3px;
+  overflow: hidden; // the corners of the description
+  color: var(--re-text);
+  text-decoration: none;
+}
+
+.examples a:hover, .examples a:focus-visible {
+  border-color: $bright-color;
+}
+
+.examples code {
+  font-size: 1.125rem;
+  white-space: pre;
+  overflow-x: auto;
+  // Room for the boxes, which the scrolling would clip. The same for all
+  // examples, so that they line up: none has boxes nested in boxes.
+  padding: calc(0.75rem + #{$re-box-padding}) 0 calc(0.75rem + #{$re-box-padding}) 10px;
+  scrollbar-width: none;
+}
+
+// The description, not the spans of the pattern, at the bottom of the card.
+.examples a > span {
+  grid-column: 1 / -1;
+  padding: 0.4rem 10px;
+  border-top: 1px solid $light-background-color;
+  background: #f7f7f7;
+  font-size: 0.875rem;
+  color: #555;
+}
+
+// An arrow: clicking searches for the example.
+.examples a::after {
+  content: "\2197\FE0E" / "";
+  grid-column: 2;
+  grid-row: 1;
+  padding-right: 10px;
+  font-size: 1.25rem;
+  color: $neutral-color;
+}
+
+.examples a:hover::after, .examples a:focus-visible::after {
+  color: $bright-color;
+}
+
+// The groups are laid out by hand for each number of columns that fits, so
+// that those next to each other are about as high. On a screen too narrow for
+// two columns, a phone, where regexes are unlikely to be typed, there is no
+// cheatsheet.
+.cheatsheet-groups {
+  display: none;
+  gap: 1rem 2rem;
+  margin-bottom: 2em;
+  // As far in as the contents of the search bar, past its border and padding.
+  padding: 0 11px;
+}
+
+@container (min-width: 28rem) {
+  .cheatsheet-groups {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    grid-template-areas:
+      "characters escaped"
+      "classes    repetition"
+      "groups     flags"
+      "anchors    anchors";
+  }
+
+  // As wide as the cheatsheet, so in two columns of its own.
+  .cheatsheet .anchors dl {
+    grid-template-columns: repeat(4, max-content);
+  }
+
+  // As far apart as the classes and their negations.
+  .cheatsheet .anchors dd:nth-of-type(odd) {
+    margin-right: 1.25rem;
+  }
+
+  // As many rows as the classes next to it.
+  .cheatsheet .repetition .at-least {
+    display: none;
+  }
+}
+
+@container (min-width: 43rem) {
+  .cheatsheet-groups {
+    grid-template-columns: 1fr 1fr 1fr;
+    grid-template-areas:
+      "characters escaped classes"
+      "repetition groups  anchors"
+      "repetition flags   anchors";
+  }
+
+  .cheatsheet .anchors dl {
+    grid-template-columns: max-content 1fr;
+  }
+
+  .cheatsheet .anchors dd:nth-of-type(odd) {
+    margin-right: 0;
+  }
+
+  .cheatsheet .repetition .at-least {
+    display: block;
+  }
+}
+
+.cheatsheet .characters { grid-area: characters; }
+.cheatsheet .escaped { grid-area: escaped; }
+.cheatsheet .classes { grid-area: classes; }
+.cheatsheet .repetition { grid-area: repetition; }
+.cheatsheet .groups { grid-area: groups; }
+.cheatsheet .anchors { grid-area: anchors; }
+.cheatsheet .flags { grid-area: flags; }
+
+.cheatsheet h2 {
+  margin: 0 0 0.5rem;
+  font-size: 1rem;
+  color: $dark-color;
+}
+
+.cheatsheet dl {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  align-items: baseline;
+  gap: 0.5rem 0.75rem;
+  margin: 0;
+}
+
+.cheatsheet dd {
+  margin: 0;
+}
+
+// Classes and their negations.
+.cheatsheet table {
+  border-collapse: collapse;
+}
+
+.cheatsheet th {
+  text-align: left;
+  font-size: 1rem;
+  color: $dark-color;
+  padding: 0 0 0.5rem;
+}
+
+.cheatsheet th h2 {
+  margin: 0;
+}
+
+.cheatsheet td {
+  vertical-align: baseline;
+  padding: 0 0.75rem 0.5rem 0;
+}
+
+// As many rows as the characters next to it.
+.cheatsheet ul {
+  display: grid;
+  grid-template-columns: repeat(2, max-content);
+  gap: 0.5rem 2rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.cheatsheet code {
+  font-size: 1rem;
+  white-space: pre;
 }
 
 .search {
@@ -403,16 +608,179 @@ details > summary::-webkit-details-marker { display: none; }
   }
 }
 
+// The colors of patterns, in the search field, the cheatsheet and the
+// examples, all at least 4.5:1 against white. See Note [Pattern editor] in
+// main.ts
+.search-bar, .cheatsheet, .examples {
+  --re-text: #{$dark-color};
+  --re-escape: #a85400;
+  --re-class: #0b7a75;
+  // Translucent, so that nested boxes are darker.
+  --re-class-background: rgba(11, 122, 117, 0.12);
+  --re-group: #6a3fb5;
+  --re-group-border: #cbbde6;
+  --re-group-background: rgba(106, 63, 181, 0.07);
+  --re-group-name: #2a6fbb;
+  --re-operator: #c42a16;
+  --re-anchor: #2a6fbb;
+  --re-anchor-background: rgba(42, 111, 187, 0.12);
+  --re-comment: #707070;
+}
+
 #search-field {
-  border: 0;
+  border: 0; // as a plain text input, see setup_plain_field in main.ts
+  flex-grow: 1;
+  min-width: 0;
   font-family: 'Iosevka HackageSearch', monospace;
   font-size: inherit;
-  width: 100%;
-  box-sizing: border-box;
+  line-height: 1.25;
+  color: var(--re-text);
+  caret-color: $dark-color;
+  white-space: pre;
+  // A single line, scrolled to the caret by the browser.
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  // Room for the boxes, which are drawn larger the more boxes they hold.
+  padding: calc(var(--levels, 0) * #{$re-box-padding} + 2px) 2px;
+  // So that what's drawn after the caret at the end, such as the edges of
+  // the boxes around it, is scrolled into view along with it.
+  padding-right: 2em;
+  scroll-padding-inline-end: 2em;
+  cursor: text;
+}
+
+#search-field::-webkit-scrollbar {
+  display: none;
 }
 
 #search-field:focus {
   outline: none;
+}
+
+// Groups and classes.
+.re-group, .re-class {
+  padding: calc(var(--level, 1) * #{$re-box-padding}) 0.1em;
+  margin: 0 0.05em;
+  border-radius: 0.3em;
+}
+
+.re-group {
+  border: 1px solid var(--re-group-border);
+}
+
+.re-group.re-active {
+  border-color: var(--re-group);
+  background: var(--re-group-background);
+}
+
+.re-class {
+  border: 1px solid transparent;
+  background: var(--re-class-background);
+}
+
+.re-class.re-active {
+  border-color: var(--re-class);
+}
+
+// Not closed in the pattern, see Note [Preview] in highlight/src/lib.rs
+.re-group.re-unclosed, .re-class.re-unclosed {
+  border-style: dashed;
+}
+
+.re-class.re-unclosed {
+  border-color: var(--re-class);
+}
+
+.re-group-punct {
+  color: var(--re-group);
+}
+
+.re-active > .re-group-punct, .re-active > .re-class-bracket {
+  font-weight: bold;
+}
+
+.re-group-name, .re-flags {
+  color: var(--re-group-name);
+  background: var(--re-group-background);
+  border-radius: 0.2em;
+}
+
+// Quantifiers, as exponents of what they repeat. Without a height of their
+// own, so that they don't make the line taller.
+.re-quantifier {
+  vertical-align: super;
+  font-size: 0.65em;
+  line-height: 0;
+  color: var(--re-operator);
+  margin-left: 0.05em;
+}
+
+// With the caret in a quantifier, what it repeats is in bold.
+.re-repetition.re-targeted {
+  font-weight: bold;
+}
+
+.re-repetition.re-targeted > .re-quantifier {
+  font-weight: normal;
+}
+
+.re-alternation {
+  color: var(--re-operator);
+  padding: 0 0.2em;
+}
+
+.re-escape {
+  color: var(--re-escape);
+}
+
+.re-class-perl, .re-class-unicode, .re-dot {
+  color: var(--re-class);
+  background: var(--re-class-background);
+  border-radius: 0.2em;
+}
+
+.re-class .re-class-perl, .re-class .re-class-unicode {
+  background: none;
+}
+
+.re-class-bracket, .re-class-range, .re-class-op {
+  color: var(--re-class);
+}
+
+.re-class-op {
+  padding: 0 0.15em;
+}
+
+.re-anchor {
+  color: var(--re-anchor);
+  background: var(--re-anchor-background);
+  border-radius: 0.2em;
+}
+
+// Chips of the same kind next to each other, such as `^\b` or `\s\w`, are
+// drawn as one, without the rounded corners between them.
+$re-chip: ".re-class-perl, .re-class-unicode, .re-dot";
+
+.re-anchor:has(+ .re-anchor), :is(#{$re-chip}):has(+ :is(#{$re-chip})) {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.re-anchor + .re-anchor, :is(#{$re-chip}) + :is(#{$re-chip}) {
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+}
+
+.re-comment {
+  color: var(--re-comment);
+  font-style: italic;
+}
+
+// The backslash of an escape sequence, which is notation even when the
+// character after it is matched as is, as in `\[`.
+.re-backslash, .re-escape-mark {
+  opacity: 0.5;
 }
 
 #glass {
@@ -590,7 +958,7 @@ hr {
     padding: 10px;
   }
 
-  .search, .results {
+  .search, .cheatsheet, .examples, .results {
     width: 100%;
     padding: 0 8px;
     box-sizing: border-box;

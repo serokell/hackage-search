@@ -28,9 +28,104 @@
           </div>
           <div class="search-bar">
             <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 75.14 75.14" id="glass"><path d="M74.68 70.25L52.85 48.43a29.82 29.82 0 10-4.42 4.42l21.82 21.83a1.58 1.58 0 002.22 0l2.21-2.21a1.58 1.58 0 000-2.22zm-44.94-17a23.48 23.48 0 1123.48-23.51 23.5 23.5 0 01-23.48 23.48z" xmlns="http://www.w3.org/2000/svg"></path></svg>
-            <input type="text" id="search-field" autofocus>
+            <!-- See Note [Pattern editor] in main.ts -->
+            <div id="search-field" contenteditable="plaintext-only" role="textbox" aria-multiline="false" aria-label="Regular expression" spellcheck="false" autocapitalize="off" autocorrect="off" translate="no"></div>
           </div>
         </div>
+        <!-- The patterns are rendered like the search field, see render_cheatsheet in main.ts -->
+        <section class="cheatsheet" aria-label="Regex cheatsheet">
+          <div class="cheatsheet-groups">
+            <div class="characters">
+              <h2>Characters</h2>
+              <dl>
+                <dt><code>a</code></dt><dd>the character a</dd>
+                <dt><code>abc</code></dt><dd>a, then b, then c</dd>
+                <dt><code>.</code></dt><dd>any character</dd>
+                <dt><code>\t</code></dt><dd>a tab</dd>
+                <dt><code>\u{3BB}</code></dt><dd>&lambda;, by its code point</dd>
+              </dl>
+            </div>
+            <div class="escaped">
+              <h2>Escaped</h2>
+              <ul>
+                <li><code>\(</code> <code>\)</code></li>
+                <li><code>\.</code></li>
+                <li><code>\[</code> <code>\]</code></li>
+                <li><code>\|</code></li>
+                <li><code>\{</code> <code>\}</code></li>
+                <li><code>\\</code></li>
+                <li><code>\^</code> <code>\$</code></li>
+                <li><code>\*</code></li>
+                <li><code>\+</code></li>
+                <li><code>\?</code></li>
+              </ul>
+            </div>
+            <div class="classes">
+              <table>
+                <thead>
+                  <tr><th colspan="2" scope="colgroup"><h2>Classes</h2></th><th scope="col">Negated</th></tr>
+                </thead>
+                <tbody>
+                  <tr><td><code>[abc]</code></td><td>a, b or c</td><td><code>[^abc]</code></td></tr>
+                  <tr><td><code>\d</code></td><td>digit</td><td><code>\D</code></td></tr>
+                  <tr><td><code>\w</code></td><td>word character</td><td><code>\W</code></td></tr>
+                  <tr><td><code>\s</code></td><td>whitespace</td><td><code>\S</code></td></tr>
+                  <tr><td><code>\pL</code></td><td>letter</td><td><code>\PL</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="repetition">
+              <h2>Repetition</h2>
+              <dl>
+                <dt><code>a*</code></dt><dd>zero or more</dd>
+                <dt><code>a+</code></dt><dd>one or more</dd>
+                <dt><code>a?</code></dt><dd>zero or one</dd>
+                <dt><code>a{3}</code></dt><dd>exactly 3</dd>
+                <dt class="at-least"><code>a{2,}</code></dt><dd class="at-least">2 or more</dd>
+                <dt><code>a+?</code></dt><dd>as few as possible</dd>
+              </dl>
+            </div>
+            <div class="groups">
+              <h2>Groups</h2>
+              <dl>
+                <dt><code>foo|bar</code></dt><dd>either</dd>
+                <dt><code>(ab)+</code></dt><dd>a group</dd>
+              </dl>
+            </div>
+            <div class="anchors">
+              <h2>Anchors</h2>
+              <dl>
+                <dt><code>^</code></dt><dd>the start of a line</dd>
+                <dt><code>$</code></dt><dd>the end of a line</dd>
+                <dt><code>\b</code></dt><dd>a word boundary</dd>
+                <dt><code>\B</code></dt><dd>not a word boundary</dd>
+              </dl>
+            </div>
+            <div class="flags">
+              <h2>Flags</h2>
+              <dl>
+                <dt><code>(?i)foo</code></dt><dd>ignore case</dd>
+                <dt><code>(?i:f)oo</code></dt><dd>ignore case in a group</dd>
+              </dl>
+            </div>
+          </div>
+        </section>
+        <!-- Only without a search; the first five are from the Query Examples page of the wiki. See setup_examples in main.ts -->
+        <section id="examples" class="examples" aria-label="Examples">
+          <h2>Examples</h2>
+          <ul>
+            <li><a><code>^type\b\s+\w+\s+::\s</code><span>standalone kind signatures</span></a></li>
+            <li><a><code>:: \[\*\]</code><span>the kind of type lists</span></a></li>
+            <li><a><code>\s':\s</code><span>promoted list constructor</span></a></li>
+            <li><a><code>^(qualified|as|family)(\s+\w+)*\s+=</code><span>identifiers that use pseudo-keywords</span></a></li>
+            <li><a><code>\(\+\d+\)</code><span>plus in operator sections</span></a></li>
+            <li><a><code>\{-#\s*LANGUAGE\s[^#]*\bLinearTypes\b</code><span>modules that enable linear types</span></a></li>
+            <li><a><code>^data\s+\w+(\s+\w+){4,}\s*=</code><span>data types with four or more parameters</span></a></li>
+            <li><a><code>\bunsafe[A-Z]\w*\s+::</code><span>signatures of unsafe functions</span></a></li>
+            <li><a><code>^\w*\p{Greek}\w*\s+::</code><span>signatures of functions with Greek names</span></a></li>
+            <li><a><code>\bderiving\s+(anyclass|via)\b</code><span>deriving with anyclass or via</span></a></li>
+          </ul>
+        </section>
         <div id="results"></div>
         <template id="results-template">
           <div class="results">
