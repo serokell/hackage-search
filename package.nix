@@ -101,6 +101,34 @@ rec {
       inherit LOCALE_ARCHIVE;
     };
 
+  # The monospace font of the front end, not part of the release. See
+  # frontend/iosevka-hackage-search/README.md
+  iosevka-hackage-search =
+    let
+      iosevka = pkgs.iosevka.override {
+        set = "HackageSearch";
+        privateBuildPlan = builtins.readFile ./frontend/iosevka-hackage-search/private-build-plans.toml;
+      };
+      python = pkgs.python3.withPackages (p: [ p.fonttools p.brotli ]);
+      # The "latin" subset of Google Fonts, and the symbols of UnicodeSyntax
+      # (reservedSymsFM and the quotes in GHC/Parser/Lexer.x): ← → ⇒ ∀ ∷ ⊸ ★
+      # ⟦ ⟧ ⤙ ⤚ ⤛ ⤜ ⦇ ⦈
+      latin = "U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD";
+      unicode-syntax = "U+2190,U+2192,U+21D2,U+2200,U+2237,U+22B8,U+2605,U+27E6-27E7,U+2919-291C,U+2987-2988";
+    in
+    pkgs.runCommand "iosevka-hackage-search" { nativeBuildInputs = [ python ]; } ''
+      mkdir -p "$out"
+      for weight in Regular Bold; do
+        # Keeps the copyright and license (name IDs 0, 13, 14), as the OFL
+        # requires them to come with the font.
+        pyftsubset "${iosevka}/share/fonts/truetype/IosevkaHackageSearch-$weight.ttf" \
+          --unicodes="${latin},${unicode-syntax}" \
+          --name-IDs=0,1,2,3,4,5,6,13,14 \
+          --flavor=woff2 \
+          --output-file="$out/iosevka-hackage-search-''${weight,,}.woff2"
+      done
+    '';
+
   frontend =
     pkgs.stdenv.mkDerivation rec {
       name = "hackage-search-frontend";
