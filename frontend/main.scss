@@ -51,6 +51,20 @@ $open-package-name-height: calc(#{$open-package-name-font-size * $open-package-n
   font-style: normal;
 }
 
+@font-face {
+  font-family: 'Iosevka HackageSearch';
+  src: url('/static/fonts/iosevka-hackage-search-regular.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+}
+
+@font-face {
+  font-family: 'Iosevka HackageSearch';
+  src: url('/static/fonts/iosevka-hackage-search-bold.woff2') format('woff2');
+  font-weight: 700;
+  font-style: normal;
+}
+
 html {
   font-size: 16px;
   // Mobile browsers inflate text in blocks they consider too wide to read
@@ -64,6 +78,12 @@ html {
 // default size (often 13px instead of 16px). Size them explicitly.
 code, #git-rev, .line-number, .error {
   font-size: $code-font-size;
+}
+
+// Not the browser's default for `code`, which is `monospace`, e.g. in the
+// lines of code of the results.
+code {
+  font-family: 'Iosevka HackageSearch', monospace;
 }
 
 h1 {
@@ -98,7 +118,7 @@ header {
   display: flex;
   align-items: baseline;
   gap: 0.5em;
-  font-family: monospace;
+  font-family: 'Iosevka HackageSearch', monospace;
   color: $neutral-color;
   text-decoration: none;
 }
@@ -385,7 +405,7 @@ details > summary::-webkit-details-marker { display: none; }
 
 #search-field {
   border: 0;
-  font-family: monospace;
+  font-family: 'Iosevka HackageSearch', monospace;
   font-size: inherit;
   width: 100%;
   box-sizing: border-box;
@@ -409,7 +429,7 @@ details > summary::-webkit-details-marker { display: none; }
 
 .line-number {
   user-select: none;
-  font-family: monospace;
+  font-family: 'Iosevka HackageSearch', monospace;
   background: $light-background-color;
   color: $neutral-color;
   padding: $line-number-padding;
@@ -482,7 +502,7 @@ hr {
 .error {
   display: inline-block;
   white-space: pre;
-  font-family: monospace;
+  font-family: 'Iosevka HackageSearch', monospace;
   border: 1px solid $bright-color;
   border-radius: 3px;
   padding: 5px;

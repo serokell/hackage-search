@@ -36,6 +36,9 @@
           ];
         };
 
+        # Not part of the release, see package.nix
+        packages.iosevka-hackage-search = p.iosevka-hackage-search;
+
         # Pass-through for the deployment tool
         packages.deploy-rs = deploy-rs.packages.${system}.deploy-rs;
 
