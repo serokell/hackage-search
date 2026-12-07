@@ -31,12 +31,14 @@ import Foreign.C.Types (CChar, CInt(..), CSize(..))
 import Foreign.Marshal.Alloc (alloca)
 import Foreign.Ptr (Ptr, castPtr)
 import Foreign.Storable (peek)
+import Network.HTTP.Types (status404)
 import qualified Network.Socket
+import Network.Wai (responseLBS)
 import Network.Wai.Handler.Warp (defaultSettings, run, runSettingsSocket)
 import qualified Options.Applicative as Opt
 import Prometheus (register)
 import Prometheus.Metric.GHC (ghcMetrics)
-import Servant ((:<|>)(..), Proxy(..), StreamGet, SourceIO, serveDirectoryFileServer)
+import Servant ((:<|>)(..), Proxy(..), StreamGet, SourceIO, Tagged(..), serveDirectoryFileServer)
 import Servant.API ((:>), Capture, CaptureAll, FromHttpApiData(..), Get, NewlineFraming, PlainText, QueryParam, Raw)
 import Servant.HTML.Blaze (HTML)
 import Servant.Prometheus (meters, monitorServant)
@@ -57,6 +59,7 @@ data Config =
     configBindTarget :: BindTarget,
     configHackagePath :: FilePath,
     configFrontEndPath :: FilePath,
+    configFontsPath :: Maybe FilePath, -- See Note [Fonts]
     configCheckMemory :: Bool, -- See Note [Startup]
     configSearchMatchLimit :: Word64 -- See Note [Search limits]
   }
@@ -69,6 +72,8 @@ type HackageSearchAPI =
          :> StreamGet NewlineFraming PlainText (SourceIO Text)
   :<|>
     "viewfile" :> CaptureAll "segments" String :> Get '[HTML] H.Html
+  :<|>
+    "static" :> "fonts" :> Raw -- See Note [Fonts]
   :<|>
     Raw -- front-end
 
@@ -340,7 +345,7 @@ towards it.
 
 hackageSearchServer :: Config -> SearchEnv -> Server HackageSearchAPI
 hackageSearchServer config env =
-  serveMetrics :<|> searchH :<|> viewfileH :<|> frontendH
+  serveMetrics :<|> searchH :<|> viewfileH :<|> fontsH :<|> frontendH
   where
     searchH q client_limits = return (searchCorpus env q client_limits)
     viewfileH q = do
@@ -348,7 +353,17 @@ hackageSearchServer config env =
       case mResult of
         Nothing -> throwError err400
         Just r -> return r
+    fontsH = maybe notFound serveDirectoryFileServer (configFontsPath config)
+    notFound = Tagged (\_ respond -> respond (responseLBS status404 [] ByteString.Lazy.empty))
     frontendH = serveDirectoryFileServer (configFrontEndPath config)
+
+{- Note [Fonts]
+~~~~~~~~~~~~~~~
+The front end loads its fonts from /static/fonts/, which nginx serves in
+production (see service.nix), so the requests never reach this server. To see
+the same fonts when running it locally, pass `--fonts result/fonts`; without
+it, they are not found.
+-}
 
 packagesPath :: Config -> FilePath
 packagesPath config = configHackagePath config </> "packages"
@@ -568,12 +583,13 @@ configOptP = do
     BindOnUnixSocket <$> Opt.strOption (Opt.long "unix" <> Opt.metavar "PATH")
   configHackagePath <- Opt.strOption (Opt.long "hackage" <> Opt.metavar "PATH")
   configFrontEndPath <- Opt.strOption (Opt.long "frontend" <> Opt.metavar "PATH")
+  configFontsPath <- Opt.optional $ Opt.strOption (Opt.long "fonts" <> Opt.metavar "PATH")
   configCheckMemory <- Opt.switch (Opt.long "check-memory" <>
     Opt.help "Exit before serving if there isn't enough memory for the corpus")
   configSearchMatchLimit <- Opt.option Opt.auto (Opt.long "search-match-limit" <> Opt.metavar "N" <>
     Opt.value defaultSearchMatchLimit <> Opt.showDefault <>
     Opt.help "Once a search has more matches than this, show only the first in each further package")
-  pure Config{configBindTarget, configHackagePath, configFrontEndPath, configCheckMemory, configSearchMatchLimit}
+  pure Config{configBindTarget, configHackagePath, configFrontEndPath, configFontsPath, configCheckMemory, configSearchMatchLimit}
 
 main :: IO ()
 main = do
