@@ -694,6 +694,7 @@ function is_search(q: string): boolean {
 
 function run_search(q: string) {
   document.getElementById("examples")!.hidden = is_search(q);
+  document.getElementById("cheatsheet")!.hidden = is_search(q);
   const old_results = document.getElementById("results")!;
   if (is_no_search(q)) {
     document.title = page_title;
