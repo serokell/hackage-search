@@ -885,11 +885,13 @@ hr {
   gap: 0 5px;
 }
 
+// In the font of the page, rather than the browser's default for buttons.
 .controls button {
   user-select: none;
   border-radius: 3px;
   border: 1px solid transparent;
-  font-size: 0.8rem;
+  font: inherit;
+  font-size: 0.875rem;
   display: inline;
   padding: 5px;
   background: none;
