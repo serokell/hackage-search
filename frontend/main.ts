@@ -719,7 +719,10 @@ function is_search(q: string): boolean {
   return !is_no_search(q);
 }
 
+// The results of the previous search are replaced, so the page goes back to
+// its top, rather than to the same distance into different results.
 function run_search(q: string) {
+  window.scrollTo(0, 0);
   document.getElementById("examples")!.hidden = is_search(q);
   document.getElementById("cheatsheet")!.hidden = is_search(q);
   const old_results = document.getElementById("results")!;
