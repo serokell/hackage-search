@@ -209,9 +209,10 @@ it costs about as much as rendering its output.
     `entry_size`), evicting the least recently used entries.
   * Only searches that run to completion are cached, not failed or abandoned
     ones.
-  * Entries are keyed by the file and package match limits as well as the
-    pattern, since replaying an entry relies on them, see Note [Match limits].
-    The search match limit is the same for all searches.
+  * Entries are keyed by the file and package match limits and the file
+    filter as well as the pattern, since replaying an entry relies on them,
+    see Note [Match limits] and Note [File filter]. The search match limit is
+    the same for all searches.
   * A FileRef is only meaningful for the snapshot it came from, so entries are
     tagged with a snapshot generation, and the cache is cleared on every
     update. A search that started before an update doesn't populate the new
@@ -229,8 +230,9 @@ struct FileRef {
 
 type CacheEntry = Arc<[FileRef]>;
 
-/// The pattern and the file and package match limits of a search.
-type CacheKey = (Box<str>, u64, u64);
+/// The pattern, the file and package match limits, and the file filter of a
+/// search.
+type CacheKey = (Box<str>, u64, u64, FileFilter);
 
 struct Cache {
     generation: u64,
@@ -316,10 +318,56 @@ struct PackageProgress {
     truncated: Option<Limit>, // See Note [Match limits]
 }
 
+/* Note [File filter]
+~~~~~~~~~~~~~~~~~~~~~
+A search goes through all files, only Haskell modules (`.hs`, `.hs-boot`,
+`.lhs` and `.lhs-boot`), or only package descriptions (`.cabal`), as the client
+asks. The files that the filter excludes are skipped without being searched, so
+they don't count towards the budget, see Note [Search budget].
+
+A replayed cache entry lists only the files that the filter of its search
+includes, so the filter is part of the cache key.
+*/
+
+/// The files a search goes through. See Note [File filter]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum FileFilter {
+    All = 0,
+    Haskell = 1,
+    Cabal = 2,
+}
+
+impl FileFilter {
+    fn from_c(filter: c_int) -> Option<FileFilter> {
+        match filter {
+            0 => Some(FileFilter::All),
+            1 => Some(FileFilter::Haskell),
+            2 => Some(FileFilter::Cabal),
+            _ => None,
+        }
+    }
+
+    fn includes(self, path: &str) -> bool {
+        match self {
+            FileFilter::All => true,
+            FileFilter::Haskell => [".hs", ".hs-boot", ".lhs", ".lhs-boot"].iter().any(|ext| path.ends_with(ext)),
+            FileFilter::Cabal => path.ends_with(".cabal"),
+        }
+    }
+}
+
+/// The position of the first file at or after `ix` that the filter includes,
+/// or the end.
+fn skip_excluded(files: &[File], filter: FileFilter, ix: usize) -> usize {
+    ix + files[ix..].iter().take_while(|f| !filter.includes(&f.path)).count()
+}
+
 /// Which files a search goes through.
 enum Plan {
-    /// All files in the snapshot, starting from the given position.
-    All { package_ix: usize, file_ix: usize },
+    /// All files in the snapshot that the filter includes, starting from the
+    /// given position. Once a file is returned, the position is at the next
+    /// included file of its package or at its end, see is_past_package.
+    All { package_ix: usize, file_ix: usize, filter: FileFilter },
     /// The files from a cache entry, starting from the given position.
     Listed { files: CacheEntry, ix: usize },
 }
@@ -401,6 +449,7 @@ fn build_searcher() -> Searcher {
 fn new_search(
     corpus: &'static Corpus,
     pattern: &str,
+    filter: Option<FileFilter>,
     file_match_limit: u64,
     package_match_limit: u64,
     search_match_limit: u64,
@@ -409,12 +458,14 @@ fn new_search(
     // scope has the same effect as it, so it shares cache entries with it.
     let package_match_limit = package_match_limit.min(search_match_limit);
     let file_match_limit = file_match_limit.min(package_match_limit);
-    let key: CacheKey = (pattern.into(), file_match_limit, package_match_limit);
+    // An unknown filter fails the search; its key is never used.
+    let key: CacheKey = (pattern.into(), file_match_limit, package_match_limit, filter.unwrap_or(FileFilter::All));
     let snapshot = corpus.snapshot();
     let cached = lock(&corpus.cache).get(snapshot.generation, &key);
-    let state = match build_matcher(pattern) {
+    let matcher = filter.ok_or_else(|| "unknown file filter".to_owned()).and_then(|f| Ok((f, build_matcher(pattern)?)));
+    let state = match matcher {
         Err(e) => State::Failed(e),
-        Ok(matcher) => State::Running(Box::new(Running {
+        Ok((filter, matcher)) => State::Running(Box::new(Running {
             matcher,
             searcher: build_searcher(),
             current: None,
@@ -428,7 +479,7 @@ fn new_search(
             recording: if cached.is_some() { None } else { Some((Vec::new(), 0)) },
             plan: match cached {
                 Some(files) => Plan::Listed { files, ix: 0 },
-                None => Plan::All { package_ix: 0, file_ix: 0 },
+                None => Plan::All { package_ix: 0, file_ix: 0, filter },
             },
         })),
     };
@@ -560,11 +611,12 @@ impl Running {
     /// The next file to search, and its size.
     fn next_file(&mut self, snapshot: &Snapshot) -> Option<(FileRef, usize)> {
         match &mut self.plan {
-            Plan::All { package_ix, file_ix } => loop {
+            Plan::All { package_ix, file_ix, filter } => loop {
                 let package = snapshot.packages.get(*package_ix)?;
+                *file_ix = skip_excluded(&package.files, *filter, *file_ix);
                 if let Some(file) = package.files.get(*file_ix) {
                     let file_ref = FileRef { package: *package_ix as u32, file: *file_ix as u32 };
-                    *file_ix += 1;
+                    *file_ix = skip_excluded(&package.files, *filter, *file_ix + 1);
                     return Some((file_ref, file.end - file.start));
                 }
                 *package_ix += 1;
@@ -582,7 +634,7 @@ impl Running {
     /// Skip the rest of the files of the given package, the current one.
     fn skip_package(&mut self, snapshot: &Snapshot, package: u32) {
         match &mut self.plan {
-            Plan::All { package_ix, file_ix } => {
+            Plan::All { package_ix, file_ix, .. } => {
                 if *package_ix == package as usize {
                     *file_ix = snapshot.packages[*package_ix].files.len();
                 }
@@ -598,7 +650,8 @@ impl Running {
     /// Whether the files of the given package have all been searched.
     fn is_past_package(&self, snapshot: &Snapshot, package: u32) -> bool {
         match &self.plan {
-            Plan::All { package_ix, file_ix } => {
+            // Excluded files at the end of the package were skipped already.
+            Plan::All { package_ix, file_ix, .. } => {
                 *package_ix != package as usize || *file_ix >= snapshot.packages[*package_ix].files.len()
             }
             Plan::Listed { files, ix } => files.get(*ix).is_none_or(|f| f.package != package),
@@ -870,11 +923,15 @@ pub unsafe extern "C" fn hs_corpus_stats(
     }
 }
 
+/// `filter` is 0 to search all files, 1 for Haskell modules only, 2 for
+/// .cabal files only. See
+/// Note [File filter]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hs_search_new(
     corpus: *const Corpus,
     pattern: *const c_char,
     pattern_len: usize,
+    filter: c_int,
     file_match_limit: u64,
     package_match_limit: u64,
     search_match_limit: u64,
@@ -882,7 +939,8 @@ pub unsafe extern "C" fn hs_search_new(
     // The corpus is never freed.
     let corpus: &'static Corpus = unsafe { &*corpus };
     let pattern = unsafe { str_arg(pattern, pattern_len) };
-    Box::into_raw(Box::new(new_search(corpus, &pattern, file_match_limit, package_match_limit, search_match_limit)))
+    let filter = FileFilter::from_c(filter);
+    Box::into_raw(Box::new(new_search(corpus, &pattern, filter, file_match_limit, package_match_limit, search_match_limit)))
 }
 
 #[unsafe(no_mangle)]
@@ -1013,7 +1071,7 @@ mod tests {
             // The first search populates the cache, the second one replays it.
             for expected_cached in [0, 1] {
                 assert_eq!(cached(), expected_cached);
-                let search = hs_search_new(corpus, pattern.as_ptr().cast(), pattern.len(), u64::MAX, u64::MAX, u64::MAX);
+                let search = hs_search_new(corpus, pattern.as_ptr().cast(), pattern.len(), 0, u64::MAX, u64::MAX, u64::MAX);
                 let (mut out, mut out_len, mut matches) = (std::ptr::null(), 0, 0);
                 macro_rules! next {
                     () => { hs_search_next(search, &mut out, &mut out_len, &mut matches) };
@@ -1043,7 +1101,7 @@ mod tests {
             assert_eq!(cached(), 1);
             // Errors are reported once, and not cached.
             let bad = "(";
-            let search = hs_search_new(corpus, bad.as_ptr().cast(), bad.len(), u64::MAX, u64::MAX, u64::MAX);
+            let search = hs_search_new(corpus, bad.as_ptr().cast(), bad.len(), 0, u64::MAX, u64::MAX, u64::MAX);
             let (mut out, mut out_len, mut matches) = (std::ptr::null(), 0, 0);
             assert_eq!(hs_search_next(search, &mut out, &mut out_len, &mut matches), SEARCH_ERROR);
             assert_eq!(hs_search_next(search, &mut out, &mut out_len, &mut matches), SEARCH_DONE);
@@ -1052,6 +1110,64 @@ mod tests {
             // An update clears the cache.
             hs_corpus_update(corpus, dir_str.as_ptr().cast(), dir_str.len(), ids.as_ptr().cast(), ids.len());
             assert_eq!(cached(), 0);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn file_filter() {
+        let dir = std::env::temp_dir().join(format!("hackage-search-core-filter-{}", std::process::id()));
+        fs::create_dir_all(dir.join("p-1/src")).unwrap();
+        fs::write(dir.join("p-1/Setup.lhs"), "x\n").unwrap();
+        fs::write(dir.join("p-1/p.cabal"), "x\n").unwrap();
+        fs::write(dir.join("p-1/src/A.hs"), "x\n").unwrap();
+        fs::write(dir.join("p-1/src/A.hs-boot"), "x\n").unwrap();
+        fs::write(dir.join("p-1/src/B.hsc"), "x\n").unwrap();
+        fs::write(dir.join("p-1/src/README"), "x\n").unwrap(); // after the last module
+        fs::create_dir_all(dir.join("q-1")).unwrap();
+        fs::write(dir.join("q-1/q.cabal"), "x\n").unwrap();
+        fs::create_dir_all(dir.join("r-1")).unwrap();
+        fs::write(dir.join("r-1/R.hs"), "x\n").unwrap();
+        let dir_str = dir.to_str().unwrap();
+        let ids = "p-1\nq-1\nr-1\n";
+        let pattern = "x";
+        // The paths of the files and the packages of the summaries, in order.
+        let run = |corpus: *mut Corpus, filter: c_int| -> Vec<String> {
+            unsafe {
+                let search = hs_search_new(corpus, pattern.as_ptr().cast(), pattern.len(), filter, u64::MAX, u64::MAX, u64::MAX);
+                let (mut out, mut out_len, mut matches) = (std::ptr::null(), 0, 0);
+                let mut seen = Vec::new();
+                loop {
+                    let r = hs_search_next(search, &mut out, &mut out_len, &mut matches);
+                    let json: serde_json::Value =
+                        serde_json::from_slice(std::slice::from_raw_parts(out, out_len)).unwrap_or_default();
+                    match r {
+                        SEARCH_FILE => seen.push(format!("{}/{}", json["package"].as_str().unwrap(), json["path"].as_str().unwrap())),
+                        SEARCH_PACKAGE => seen.push(format!("[{}]", json["package"].as_str().unwrap())),
+                        SEARCH_PENDING => {}
+                        SEARCH_DONE => break,
+                        _ => panic!("search failed"),
+                    }
+                }
+                hs_search_free(search);
+                seen
+            }
+        };
+        unsafe {
+            let corpus = hs_corpus_new();
+            hs_corpus_update(corpus, dir_str.as_ptr().cast(), dir_str.len(), ids.as_ptr().cast(), ids.len());
+            let haskell = ["p-1/Setup.lhs", "p-1/src/A.hs", "p-1/src/A.hs-boot", "[p-1]", "r-1/R.hs", "[r-1]"];
+            // Searched, then replayed from the cache, which the filters don't share.
+            for _ in 0..2 {
+                assert_eq!(run(corpus, 1), haskell);
+                assert_eq!(run(corpus, 2), ["p-1/p.cabal", "[p-1]", "q-1/q.cabal", "[q-1]"]);
+                assert_eq!(run(corpus, 0).len(), 11); // 8 files, 3 summaries
+            }
+            // An unknown filter fails the search.
+            let search = hs_search_new(corpus, pattern.as_ptr().cast(), pattern.len(), 3, u64::MAX, u64::MAX, u64::MAX);
+            let (mut out, mut out_len, mut matches) = (std::ptr::null(), 0, 0);
+            assert_eq!(hs_search_next(search, &mut out, &mut out_len, &mut matches), SEARCH_ERROR);
+            hs_search_free(search);
         }
         fs::remove_dir_all(dir).unwrap();
     }
