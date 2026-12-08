@@ -789,6 +789,52 @@ $re-chip: ".re-class-perl, .re-class-unicode, .re-dot";
   margin: auto 10px auto 0;
 }
 
+// An X at the end of the search bar, as tall as the magnifying glass at its
+// start, on a grey circle so that it stands out, and red on hover like the
+// links. The circle is larger than the button, by a shadow, which takes up no
+// room.
+#button-clear {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 1em;
+  height: 1em;
+  margin: auto 0 auto 10px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: $light-background-color;
+  box-shadow: 0 0 0 0.25em $light-background-color;
+  color: #666;
+  cursor: pointer;
+}
+
+#button-clear[hidden] {
+  display: none;
+}
+
+#button-clear svg {
+  width: 0.7em;
+  height: 0.7em;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+}
+
+#button-clear:hover {
+  color: white;
+  background: $bright-color;
+  box-shadow: 0 0 0 0.25em $bright-color;
+}
+
+// Around the circle, not the button.
+#button-clear:focus-visible {
+  outline: 1px dotted $neutral-color;
+  outline-offset: calc(0.25em + 2px);
+}
+
 .match {
   background-color: $bright-color;
   color: white;
