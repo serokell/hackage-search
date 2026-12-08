@@ -33,6 +33,8 @@
             <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 75.14 75.14" id="glass"><path d="M74.68 70.25L52.85 48.43a29.82 29.82 0 10-4.42 4.42l21.82 21.83a1.58 1.58 0 002.22 0l2.21-2.21a1.58 1.58 0 000-2.22zm-44.94-17a23.48 23.48 0 1123.48-23.51 23.5 23.5 0 01-23.48 23.48z" xmlns="http://www.w3.org/2000/svg"></path></svg>
             <!-- See Note [Pattern editor] in main.ts -->
             <div id="search-field" contenteditable="plaintext-only" role="textbox" aria-multiline="false" aria-label="Regular expression" spellcheck="false" autocapitalize="off" autocorrect="off" translate="no"></div>
+            <!-- Only with a pattern to clear, see setup_clear_button in main.ts -->
+            <button id="button-clear" type="button" aria-label="Clear" title="Clear" hidden><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10" aria-hidden="true"><path d="M1.5 1.5l7 7m0-7l-7 7"></path></svg></button>
           </div>
         </div>
         <!-- Only without a search, like the examples. The patterns are rendered like the search field, see render_cheatsheet in main.ts -->

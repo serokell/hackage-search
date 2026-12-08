@@ -140,7 +140,10 @@ window.onload = function () {
     set_search_q(q);
     run_search(q);
   };
-  const editor = setup_pattern_editor(search_field, parser, () => search_for(editor.value()));
+  const button_clear = document.getElementById("button-clear")!;
+  const editor = setup_pattern_editor(search_field, parser, () => search_for(editor.value()),
+    value => { button_clear.hidden = value === ""; });
+  setup_clear_button(button_clear, editor, search_for);
   setup_examples(q => {
     editor.focus();
     editor.set_value(q);
@@ -168,6 +171,17 @@ window.onload = function () {
   const button_collapse_all = document.getElementById("button-collapse-all")!;
   button_expand_all.addEventListener("click", event => { set_details_open(true) });
   button_collapse_all.addEventListener("click", event => { set_details_open(false) });
+}
+
+// The X in the search bar, shown while there's a pattern (see the on_change of
+// setup_pattern_editor), goes back to the page without a search, keeping the
+// file filter. The pattern can be brought back with undo.
+function setup_clear_button(button: HTMLElement, editor: PatternEditor, search_for: (q: string) => void) {
+  button.addEventListener("click", () => {
+    editor.focus();
+    editor.clear();
+    search_for("");
+  });
 }
 
 function set_details_open (open_value: boolean) {
@@ -276,6 +290,7 @@ type PatternEditor =
   {
     value: () => string
     set_value: (value: string) => void
+    clear: () => void // unlike set_value(""), can be undone
     focus: () => void
   }
 
@@ -304,13 +319,16 @@ plain text input instead, see setup_plain_field.
 
 */
 
-function setup_pattern_editor(element: HTMLElement, load: Promise<PatternParser>, on_enter: () => void): PatternEditor {
-  if (!supports_plaintext_only()) return setup_plain_field(element, on_enter);
+// on_change is called with the new value whenever it changes, by typing,
+// undo, or set_value and clear.
+function setup_pattern_editor(element: HTMLElement, load: Promise<PatternParser>, on_enter: () => void, on_change: (value: string) => void): PatternEditor {
+  if (!supports_plaintext_only()) return setup_plain_field(element, on_enter, on_change);
   let parser: PatternParser | null = null;
   let value = "";
   const history = { entries: <HistoryEntry[]>[], index: -1 };
 
   const render = (selection: TextRange | null) => {
+    on_change(value);
     render_pattern(element, value, parser === null ? null : parser(value));
     if (selection !== null && document.activeElement === element) {
       set_text_range(element, selection);
@@ -417,6 +435,12 @@ function setup_pattern_editor(element: HTMLElement, load: Promise<PatternParser>
       record("", end);
       render(end);
     },
+    clear: () => {
+      value = "";
+      const start = { start: 0, end: 0 };
+      record("deleteContent", start);
+      render(start);
+    },
     focus: () => element.focus()
   };
 }
@@ -440,7 +464,7 @@ function supports_plaintext_only(): boolean {
 
 // Replaces the element of the search field with a plain text input, without
 // the structure of the pattern. See Note [Pattern editor]
-function setup_plain_field(element: HTMLElement, on_enter: () => void): PatternEditor {
+function setup_plain_field(element: HTMLElement, on_enter: () => void, on_change: (value: string) => void): PatternEditor {
   const input = document.createElement("input");
   input.type = "text";
   input.id = element.id;
@@ -451,9 +475,12 @@ function setup_plain_field(element: HTMLElement, on_enter: () => void): PatternE
   input.addEventListener("keydown", event => {
     if (event.key === "Enter" && !event.isComposing) on_enter();
   });
+  input.addEventListener("input", () => on_change(input.value));
   return {
     value: () => input.value,
-    set_value: (new_value: string) => { input.value = new_value; },
+    set_value: (new_value: string) => { input.value = new_value; on_change(input.value); },
+    // A change made by a script can't be undone in an input.
+    clear: () => { input.value = ""; on_change(""); },
     focus: () => input.focus()
   };
 }
