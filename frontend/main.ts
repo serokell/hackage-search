@@ -10,6 +10,14 @@ const page_title = document.title;
 // in it. See Note [Match limits] in backend/core/src/lib.rs
 type Limit = "file" | "package" | "search"
 
+// The files a search goes through, as in ?files= on the page and the backend:
+// only Haskell modules (.hs, .hs-boot, .lhs and .lhs-boot files), only
+// .cabal files, or all text files. On the page, the default is left out.
+// See Note [File filter] in backend/Search.hs
+type FileFilter = "hs" | "cabal" | "all"
+const file_filters: FileFilter[] = ["hs", "cabal", "all"];
+const default_file_filter: FileFilter = "hs";
+
 type SearchOut =
   | {
       type: "file"
@@ -74,6 +82,7 @@ type Results =
 type SearchDownload =
   {
     query: string
+    files: FileFilter
     matches: number
     truncated: Limit | null
     packages: SearchDownloadPkg[]
@@ -136,6 +145,10 @@ window.onload = function () {
     editor.focus();
     editor.set_value(q);
     search_for(q);
+  });
+  setup_file_filter(() => {
+    set_example_hrefs();
+    search_for(editor.value());
   });
   editor.focus();
   const search_q = get_search_q();
@@ -445,6 +458,51 @@ function setup_plain_field(element: HTMLElement, on_enter: () => void): PatternE
   };
 }
 
+// With the other parameters of the page, such as ?limits= and ?files=, so
+// they are set again when those change.
+function set_example_hrefs() {
+  for (const link of Array.from(document.querySelectorAll<HTMLAnchorElement>(".examples a"))) {
+    const url = new URL(window.location.href);
+    url.searchParams.set("q", example_q(link));
+    link.href = url.toString();
+  }
+}
+
+function example_q(link: HTMLAnchorElement): string {
+  return link.querySelector("code")!.textContent ?? "";
+}
+
+// The radio buttons that choose the files to search, as in ?files= on the
+// page. A change searches again, as Enter does.
+function setup_file_filter(on_change: () => void) {
+  const current = get_file_filter();
+  set_file_filter(current); // drops an unknown value from the URL
+  for (const input of Array.from(document.querySelectorAll<HTMLInputElement>(".file-filter input"))) {
+    input.checked = input.value === current;
+    input.addEventListener("change", () => {
+      if (!input.checked) return;
+      set_file_filter(<FileFilter>input.value);
+      on_change();
+    });
+  }
+}
+
+function get_file_filter(): FileFilter {
+  const files = new URL(window.location.href).searchParams.get("files");
+  return file_filters.find(f => f === files) ?? default_file_filter;
+}
+
+function set_file_filter(files: FileFilter) {
+  const new_url = new URL(window.location.href);
+  if (files === default_file_filter) {
+    new_url.searchParams.delete("files");
+  }
+  else {
+    new_url.searchParams.set("files", files);
+  }
+  history.replaceState(null, "", new_url.toString());
+}
+
 // Renders the patterns of the cheatsheet and of the examples as the search
 // field renders patterns.
 function render_cheatsheet(load: Promise<PatternParser>) {
@@ -459,12 +517,9 @@ function render_cheatsheet(load: Promise<PatternParser>) {
 // The examples, shown without a search, are searched for when clicked. They
 // are links too, e.g. to be opened in a new tab.
 function setup_examples(search: (q: string) => void) {
+  set_example_hrefs();
   for (const link of Array.from(document.querySelectorAll<HTMLAnchorElement>(".examples a"))) {
-    const q = link.querySelector("code")!.textContent ?? "";
-    // With the other parameters of the page, such as ?limits=
-    const url = new URL(window.location.href);
-    url.searchParams.set("q", q);
-    link.href = url.toString();
+    const q = example_q(link);
     link.addEventListener("click", event => {
       if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
       event.preventDefault();
@@ -651,8 +706,9 @@ function run_search(q: string) {
   const result_map: PkgResultMap = {}
   const results = instantiate_results_template();
   old_results.parentNode!.replaceChild(results.element, old_results);
-  const resource = rg_endpoint(q);
-  fetch_and_process(q, resource, result_map, results).catch(
+  const files = get_file_filter();
+  const resource = rg_endpoint(q, files);
+  fetch_and_process(q, files, resource, result_map, results).catch(
     error => {
       const err = instantiate_error_template(error.toString());
       results.items.append(err);
@@ -673,10 +729,13 @@ function page_relative_path(name: string): string {
 // ?limits=N,M on the page is passed on to the backend, which stops searching a
 // file once it has more than N matches, and a package once it has more than M.
 // See Note [Search limits] in backend/Search.hs
-function rg_endpoint(q: string): string {
+// The file filter is always passed, since the default of the backend differs
+// from that of the page. See Note [File filter] in backend/Search.hs
+function rg_endpoint(q: string, files: FileFilter): string {
+  const params = new URLSearchParams({ files: files });
   const limits = new URL(window.location.href).searchParams.get("limits");
-  const query = limits === null ? "" : "?limits=" + encodeURIComponent(limits);
-  return endpoint_path('rg') + encodeURIComponent(q) + query;
+  if (limits !== null) params.set("limits", limits);
+  return endpoint_path('rg') + encodeURIComponent(q) + "?" + params.toString();
 }
 
 function viewfile_endpoint(filepath: string, line_number_str: string): string {
@@ -703,7 +762,7 @@ function set_title(q: string) {
   document.title = "Hackage Search: " + q;
 }
 
-async function fetch_and_process(q: string, resource: string, result_map: PkgResultMap, results: Results) {
+async function fetch_and_process(q: string, files: FileFilter, resource: string, result_map: PkgResultMap, results: Results) {
   const controller = new AbortController();
   const response = await fetch(resource, { signal: controller.signal });
   check_response_status(response);
@@ -747,7 +806,7 @@ async function fetch_and_process(q: string, resource: string, result_map: PkgRes
     close_render_queue(render_queue);
   }
   if (complete) {
-    results.footer.append(instantiate_download_template(q, chunks));
+    results.footer.append(instantiate_download_template(q, files, chunks));
   }
   await renderer;
 }
@@ -1087,7 +1146,7 @@ function instantiate_results_template(): Results {
   return results;
 }
 
-function instantiate_download_template(q: string, chunks: Uint8Array<ArrayBuffer>[]): Element {
+function instantiate_download_template(q: string, files: FileFilter, chunks: Uint8Array<ArrayBuffer>[]): Element {
   const download = clone_template("download-template");
   // The size of the response, which the download is a little smaller than:
   // the same data, without the fields repeated on every line.
@@ -1096,7 +1155,7 @@ function instantiate_download_template(q: string, chunks: Uint8Array<ArrayBuffer
   download.querySelector("button")!.addEventListener("click", async () => {
     // Parsed again on demand rather than kept around after rendering.
     const response = await new Blob(chunks).text();
-    const json = JSON.stringify(group_search_out(q, response));
+    const json = JSON.stringify(group_search_out(q, files, response));
     const url = URL.createObjectURL(new Blob([json], { type: "application/json" }));
     const a = document.createElement("a");
     a.href = url;
@@ -1117,8 +1176,8 @@ function format_size(bytes: number): string {
 
 // The backend sends the files of a package together, followed by the
 // package summary, so a single pass groups them.
-function group_search_out(q: string, response: string): SearchDownload {
-  const download: SearchDownload = { query: q, matches: 0, truncated: null, packages: [] };
+function group_search_out(q: string, files: FileFilter, response: string): SearchDownload {
+  const download: SearchDownload = { query: q, files: files, matches: 0, truncated: null, packages: [] };
   let pkg: SearchDownloadPkg | null = null;
   for (const line of response.split("\n")) {
     if (line.length === 0) continue;

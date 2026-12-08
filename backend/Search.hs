@@ -69,6 +69,7 @@ type HackageSearchAPI =
   :<|>
     "rg" :> Capture "pattern" String
          :> QueryParam "limits" ClientLimits -- See Note [Search limits]
+         :> QueryParam "files" FileFilter    -- See Note [File filter]
          :> StreamGet NewlineFraming PlainText (SourceIO Text)
   :<|>
     "viewfile" :> CaptureAll "segments" String :> Get '[HTML] H.Html
@@ -101,7 +102,7 @@ foreign import ccall unsafe "hs_corpus_stats"
   c_corpus_stats :: Ptr CorpusObj -> Ptr Word64 -> Ptr Word64 -> Ptr Word64 -> IO ()
 
 foreign import ccall safe "hs_search_new"
-  c_search_new :: Ptr CorpusObj -> Ptr CChar -> CSize -> Word64 -> Word64 -> Word64 -> IO (Ptr SearchObj)
+  c_search_new :: Ptr CorpusObj -> Ptr CChar -> CSize -> CInt -> Word64 -> Word64 -> Word64 -> IO (Ptr SearchObj)
 
 -- safe: dropping the last reference to an outdated snapshot frees its memory
 foreign import ccall safe "hs_search_free"
@@ -157,11 +158,11 @@ data SearchStep
 
 -- The semaphore limits how many searches run in Rust at once.
 -- See Note [Search limits]
-withSearch :: QSem -> Corpus -> String -> MatchLimits -> (IO SearchStep -> IO a) -> IO a
-withSearch slots (Corpus corpus) search_pattern MatchLimits{fileMatchLimit, packageMatchLimit, searchMatchLimit} k =
+withSearch :: QSem -> Corpus -> String -> FileFilter -> MatchLimits -> (IO SearchStep -> IO a) -> IO a
+withSearch slots (Corpus corpus) search_pattern file_filter MatchLimits{fileMatchLimit, packageMatchLimit, searchMatchLimit} k =
   bracket
     (withSlot (withUtf8 search_pattern $ \ptr len ->
-      c_search_new corpus ptr len fileMatchLimit packageMatchLimit searchMatchLimit))
+      c_search_new corpus ptr len (fileFilterCode file_filter) fileMatchLimit packageMatchLimit searchMatchLimit))
     c_search_free $ \search ->
   alloca $ \p_out ->
   alloca $ \p_out_len ->
@@ -194,6 +195,11 @@ withSearch slots (Corpus corpus) search_pattern MatchLimits{fileMatchLimit, pack
     withSlot = bracket_ (waitQSem slots) (signalQSem slots)
     castCChar :: Ptr Word8 -> Ptr CChar
     castCChar = castPtr
+    -- See hs_search_new in backend/core/src/lib.rs
+    fileFilterCode :: FileFilter -> CInt
+    fileFilterCode FilesAll = 0
+    fileFilterCode FilesHaskell = 1
+    fileFilterCode FilesCabal = 2
 
 --------------------------------------------------------------------------------
 
@@ -222,15 +228,37 @@ instance FromHttpApiData ClientLimits where
     = Right (ClientLimits file_limit package_limit)
     | otherwise = Left (Text.pack "expected limits=N,M (per file, per package)")
 
-searchCorpus :: SearchEnv -> String -> Maybe ClientLimits -> SourceT IO Text
-searchCorpus SearchEnv{envCorpus, envReady, envSlots, envSearchMatchLimit} search_pattern client_limits
+-- The files to search, as in ?files=hs, ?files=cabal or ?files=all.
+-- See Note [File filter]
+data FileFilter = FilesHaskell | FilesCabal | FilesAll
+
+instance FromHttpApiData FileFilter where
+  parseQueryParam t
+    | t == Text.pack "hs" = Right FilesHaskell
+    | t == Text.pack "cabal" = Right FilesCabal
+    | t == Text.pack "all" = Right FilesAll
+    | otherwise = Left (Text.pack "expected files=hs, files=cabal or files=all")
+
+{- Note [File filter]
+~~~~~~~~~~~~~~~~~~~~~
+With ?files=hs, a search only goes through Haskell modules (.hs, .hs-boot,
+.lhs and .lhs-boot files), with ?files=cabal, through
+.cabal files, and with ?files=all, through all text files, which is the
+default for compatibility with clients from before the parameter existed. The
+front end always passes it, and searches Haskell modules by default. See
+Note [File filter] in backend/core/src/lib.rs
+-}
+
+searchCorpus :: SearchEnv -> String -> Maybe ClientLimits -> Maybe FileFilter -> SourceT IO Text
+searchCorpus SearchEnv{envCorpus, envReady, envSlots, envSearchMatchLimit} search_pattern client_limits file_filter
   | length search_pattern > maxPatternLength = -- See Note [Search limits]
       source [jsonEncodeErr (Text.pack ("The query is longer than " ++ show maxPatternLength ++ " characters"))]
   | otherwise =
       SourceT $ \k -> do
         ready <- readIORef envReady -- See Note [Startup]
         if ready
-          then withSearch envSlots envCorpus search_pattern limits (\next -> searchResults next >>= k)
+          then withSearch envSlots envCorpus search_pattern (fromMaybe FilesAll file_filter) limits
+                 (\next -> searchResults next >>= k)
           else k (Yield still_loading Stop)
   where
     ClientLimits file_limit package_limit =
@@ -347,7 +375,7 @@ hackageSearchServer :: Config -> SearchEnv -> Server HackageSearchAPI
 hackageSearchServer config env =
   serveMetrics :<|> searchH :<|> viewfileH :<|> fontsH :<|> frontendH
   where
-    searchH q client_limits = return (searchCorpus env q client_limits)
+    searchH q client_limits file_filter = return (searchCorpus env q client_limits file_filter)
     viewfileH q = do
       mResult <- liftIO (viewFile config q)
       case mResult of

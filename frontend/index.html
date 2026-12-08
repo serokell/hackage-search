@@ -17,8 +17,17 @@
       <h1> Hackage Search </h1>
         <div class="search">
           <div class="controls">
-            <button id="button-expand-all">Expand all</button>
-            <button id="button-collapse-all">Collapse all</button>
+            <!-- See setup_file_filter in main.ts -->
+            <div class="file-filter" role="radiogroup" aria-labelledby="file-filter-label">
+              <span id="file-filter-label">Search in</span>
+              <label title="Search only .hs, .hs-boot, .lhs and .lhs-boot files"><input type="radio" name="files" value="hs">.hs<span class="wide-only"> files</span></label>
+              <label title="Search only .cabal files"><input type="radio" name="files" value="cabal">.cabal<span class="wide-only"> files</span></label>
+              <label title="Search all text files"><input type="radio" name="files" value="all">all<span class="wide-only"> files</span></label>
+            </div>
+            <div class="control-buttons">
+              <button id="button-expand-all">Expand all</button>
+              <button id="button-collapse-all">Collapse all</button>
+            </div>
           </div>
           <div class="search-bar">
             <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 75.14 75.14" id="glass"><path d="M74.68 70.25L52.85 48.43a29.82 29.82 0 10-4.42 4.42l21.82 21.83a1.58 1.58 0 002.22 0l2.21-2.21a1.58 1.58 0 000-2.22zm-44.94-17a23.48 23.48 0 1123.48-23.51 23.5 23.5 0 01-23.48 23.48z" xmlns="http://www.w3.org/2000/svg"></path></svg>
