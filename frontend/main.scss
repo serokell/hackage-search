@@ -882,25 +882,7 @@ hr {
 .controls {
   padding: 5px;
   display: flex;
-  justify-content: space-between;
-  align-items: center;
-}
-
-// Each group wraps whole items onto new lines rather than breaking
-// a multi-word link or button in the middle.
-.controls > div {
-  display: flex;
-  flex-wrap: wrap;
   gap: 0 5px;
-}
-
-.controls > div:last-child {
-  justify-content: flex-end;
-  text-align: right;
-}
-
-.controls a, .controls button {
-  white-space: nowrap;
 }
 
 .controls button {
@@ -913,20 +895,10 @@ hr {
   background: none;
   color: $neutral-color;
   text-decoration: underline;
+  white-space: nowrap;
 }
 
-.controls a, .controls a:visited {
-  border-radius: 3px;
-  border: 1px solid transparent;
-  color: $neutral-color;
-  padding: 2px;
-}
-
-.controls a:hover {
-  color: $bright-color;
-}
-
-.controls a:focus, .controls button:focus {
+.controls button:focus {
   outline: inherit;
   border: 1px dotted $neutral-color;
 }
@@ -974,12 +946,6 @@ hr {
 
   .package-status {
     --margin-top: 0.5em;
-  }
-
-  // Shortens the links next to Expand All and Collapse All, so that they all
-  // fit on one line.
-  .wide-only {
-    display: none;
   }
 
   .results-footer {

@@ -144,7 +144,8 @@ window.onload = function () {
     search_for(search_q);
   }
   // The package and file names in the results stick below the search bar,
-  // whose height changes, e.g. when the controls wrap on a narrow screen.
+  // whose height changes, e.g. with the boxes nested in the pattern, which
+  // take more room the deeper they go.
   const search = document.querySelector(".search")!;
   new ResizeObserver(entries => {
     const height = entries[0].borderBoxSize[0].blockSize;
