@@ -6,6 +6,19 @@
 nix build
 ```
 
+## Run locally
+
+Download a few packages from Hackage (`--limit` is the number of packages to
+download, on top of those already on disk), then serve them at
+http://localhost:8080:
+
+```
+mkdir -p ~/hackage-data
+nix build
+./result/bin/hackage-download --hackage ~/hackage-data --limit 50
+./result/bin/hackage-search --port 8080 --hackage ~/hackage-data --frontend result/html --fonts result/fonts
+```
+
 ## Development
 
 ```
